@@ -1,0 +1,230 @@
+namespace dungeon3d
+
+const TICK: f32 = 0.0166667
+
+test "every level is walled in and fully connected" (seed: u64) {
+    for n in 0u64..12 {
+        let rng = std.rand.seeded(seed * 1000 + n)
+        let l = make_level(mut rng)
+        assert l.rooms.len() >= 4
+        assert l.torches.len() >= 4
+        let flow: Vec<i64> = Vec.filled((N * N).to_u64(), -1)
+        let start = l.rooms[0].center()
+        flood(l.walls, cell_of(start.x), cell_of(start.y), mut flow)
+        for y in 0..N {
+            for x in 0..N {
+                let wall = wall_at(l.walls, x, y) != 0
+                if x == 0 || y == 0 || x == N - 1 || y == N - 1 { assert wall }
+                assert wall || flow[(y * N + x).to_u64()] >= 0
+            }
+        }
+    }
+}
+
+test "random mashing never leaves the map or breaks a rule" (seed: u64) {
+    let rng = std.rand.seeded(seed + 99)
+    let g = new_game(seed, seed % 3)
+    let in_ = Input {}
+    for n in 0u64..2500 {
+        if n % 12 == 0 {
+            in_ = Input {
+                ahead: rng.range_f32(-1.0, 1.0),
+                side: rng.range_f32(-1.0, 1.0),
+                turn: rng.range_f32(-0.2, 0.2),
+                fire: rng.below(2) == 0,
+                run: rng.below(2) == 0,
+                tilt: rng.range_f32(-0.2, 0.2),
+                aim: rng.below(3) == 0,
+                crouch: rng.below(4) == 0,
+                reload: rng.below(5) == 0,
+                bash: rng.below(5) == 0,
+                weapon: rng.below(4),
+            }
+        }
+        g.step(in_, TICK)
+        assert wall_at(g.level.walls, cell_of(g.x), cell_of(g.y)) == 0
+        assert g.hp >= 0.0 && g.hp <= 100.0 && g.spare[1] <= 36 && g.spare[2] <= 180
+        for w in 0u64..3 { assert g.mag[w] <= gun(w).size }
+        assert (g.hp == 0.0) == (g.status == .Dead)
+        for f in g.foes { assert wall_at(g.level.walls, cell_of(f.x), cell_of(f.y)) == 0 }
+    }
+}
+
+/// A square empty hall with the player at one end, looking down it, and nothing else inside.
+priv fn hall() -> Game {
+    let g = new_game(5, 1)
+    for y in 1..(N - 1) { for x in 1..(N - 1) { g.level.walls[(y * N + x).to_u64()] = 0 } }
+    g.foes = []
+    g.things = []
+    g.x = 5.5
+    g.y = 16.5
+    g.angle = 0.0
+    g.pitch = -0.1
+    g.portal = Spot { x: 28.5, y: 28.5 }
+    g
+}
+
+test "shots hit what is in front, and walls stop them" {
+    let g = hall()
+    g.foes.push(Foe { kind: 0, x: 9.5, y: 16.5, hp: 1.0 })
+    g.level.walls[(16 * N + 7).to_u64()] = 1
+    g.step(Input { fire: true, weapon: 0 }, TICK)
+    assert g.kills == 0
+    g.level.walls[(16 * N + 7).to_u64()] = 0
+    g.cool = 0.0
+    g.step(Input { fire: true }, TICK)
+    assert g.kills == 1 && g.foes[0].dead
+}
+
+test "shells run out, and reloading moves spares into the gun" {
+    let g = hall()
+    g.weapon = 1
+    g.mag[1] = 1
+    g.spare[1] = 4
+    g.step(Input { fire: true }, TICK)
+    assert g.mag[1] == 0
+    g.cool = 0.0
+    for _ in 0..200 { g.step(Input { reload: true }, TICK) }
+    assert g.mag[1] == 4 && g.spare[1] == 0
+}
+
+test "a shot to the head does more than one to the body" {
+    let body = hall()
+    body.foes.push(Foe { kind: 2, x: 8.5, y: 16.5, hp: 140.0 })
+    body.angle = 0.0
+    body.aim = 1.0
+    let head = hall()
+    head.foes.push(Foe { kind: 2, x: 8.5, y: 16.5, hp: 140.0 })
+    head.aim = 1.0
+    head.pitch = std.f32.atan2(1.0 * foe_size(2) - head.eye, 3.0)
+    body.step(Input { fire: true, aim: true }, TICK)
+    head.step(Input { fire: true, aim: true }, TICK)
+    assert body.foes[0].hp < 140.0 && head.foes[0].hp < body.foes[0].hp
+}
+
+test "a blow with the gun breaks an attack" {
+    let g = hall()
+    g.foes.push(Foe { kind: 2, x: 6.2, y: 16.5, hp: 140.0, awake: true, windup: 0.1 })
+    g.step(Input { bash: true }, TICK)
+    assert g.foes[0].windup == 0.0 && g.foes[0].hp < 140.0
+}
+
+test "distances and light are sane everywhere" {
+    let g = new_game(3, 0)
+    let field = distance_map(g.level.walls)
+    let light = light_map(g.level.walls, g.level.torches)
+    assert field.len() == (FIELD * FIELD).to_u64() && light.len() == (LIGHT * LIGHT * 2).to_u64()
+    for j in 0..FIELD {
+        for i in 0..FIELD {
+            let wall = wall_at(g.level.walls, i * N / FIELD, j * N / FIELD) != 0
+            assert (field[(j * FIELD + i).to_u64()] < 0.0) == wall
+        }
+    }
+    for v in light { assert v >= 0.0 && v < 9.0 }
+}
+
+test "barrels set each other off and kill foes nearby" {
+    let g = hall()
+    g.things.push(Thing { kind: BARREL, x: 12.0, y: 16.5, hp: 1.0 })
+    g.things.push(Thing { kind: BARREL, x: 13.5, y: 16.5, hp: 20.0 })
+    g.foes.push(Foe { kind: 0, x: 14.5, y: 16.5, hp: foe_hp(0) })
+    g.step(Input { fire: true, weapon: 0 }, TICK)
+    assert g.blasts.len() == 2 && g.kills == 1 && g.hp == 100.0
+}
+
+test "the portal needs the rune, and the last boss ends the game" {
+    let g = hall()
+    g.portal = Spot { x: g.x, y: g.y }
+    g.step(Input {}, TICK)
+    assert g.depth == 1
+    g.things.push(Thing { kind: RUNE, x: g.x, y: g.y })
+    g.step(Input {}, TICK)
+    assert g.depth == 2 && !g.has_rune
+    let h = hall()
+    h.depth = LAST_LEVEL
+    h.foes.push(Foe { kind: 3, x: 9.5, y: 16.5, hp: 1.0 })
+    h.step(Input { fire: true, weapon: 0 }, TICK)
+    assert h.status == .Won
+}
+
+/// Plays whole games with the bot and counts how many it wins.
+priv fn bot_wins(difficulty: u64, games: u64) -> u64 {
+    let wins: u64 = 0
+    let deepest: Vec<u64> = []
+    for seed in 0..games {
+        let g = new_game(seed, difficulty)
+        for _ in 0..60000 {
+            if g.status != .Playing { break }
+            g.step(g.autopilot(TICK), TICK)
+        }
+        // Still playing after 16 minutes would mean the level could not be finished.
+        assert g.status != .Playing
+        if g.status == .Won { wins += 1 }
+        deepest.push(g.depth)
+    }
+    dbg((difficulty, wins, deepest))
+    wins
+}
+
+test "any seed and any clock make another seed" {
+    let top: u64 = 0xFFFFFFFFFFFFFFFF
+    assert next_seed(top, top) != next_seed(top, 1)
+    let s = top
+    for n in 0u64..200000 { s = next_seed(s, top - n) }
+    let _ = new_game(top, 2)
+}
+
+test "no foe can see the player at the start" (seed: u64) {
+    for n in 0u64..40 {
+        let g = new_game(seed * 100 + n, 2)
+        assert g.foes.len() > 5
+        for f in g.foes { assert dist2(f.x, f.y, g.x, g.y) >= 100.0 || !sees(g.level.walls, g.x, g.y, f.x, f.y) }
+    }
+}
+
+test "the bot can win on normal" { assert bot_wins(0, 30) >= 3 }
+test "hard is harder than normal" { assert bot_wins(1, 30) < bot_wins(0, 30) }
+test "nightmare games always end" { assert bot_wins(2, 30) <= 3 }
+
+test "mixed sound is audible, never broken, and dies away" {
+    let g = hall()
+    let m = new_mixer()
+    m.gain = 1.0
+    for clip in m.clips { for x in clip { assert x > -9.0 && x < 9.0 } }
+    m.hear(g, [Noise { sound: .Boom, x: 9.0, y: 14.0 }], 1.0, 0.01)
+    let loud: i64 = 0
+    let late: i64 = 0
+    for n in 0u64..500 {
+        for s in m.mix() {
+            let left = (s & 0xFFFF).to_i64()
+            let size = if left > 32767 { 65536 - left } else { left }
+            if n < 60 { loud = std.num.max(loud, size) }
+            if n > 480 { late = std.num.max(late, size) }
+        }
+    }
+    dbg((loud, late))
+    assert loud > 6000 && late < loud / 6
+}
+
+test "pictures and sound keep up with whole games at uneven speeds" (seed: u64) {
+    let rng = std.rand.seeded(seed + 500)
+    let m = new_mixer()
+    m.gain = 1.0
+    let g = new_game(seed * 31 + 7, seed % 3)
+    let time: f32 = 0.0
+    for n in 0u64..7000 {
+        let dt = rng.range_f32(0.0005, 0.0166)
+        time += dt
+        g.step(g.autopilot(dt), dt)
+        m.hear(g, g.sounds, 1.0, dt)
+        if n % 3 == 0 {
+            let e = entities(g, true)
+            assert e.0.len() <= 96 && e.0.len() == e.1.len() && e.0.len() == e.2.len()
+            let l = lights(g, time, (g.x, g.y, 0.8))
+            assert l.0.len() >= 24 && l.0.len() <= 48 && l.0.len() == l.1.len()
+            for x in e.0 { assert x > -99.0 && x < 99.0 }
+        }
+        if n % 12 == 0 { assert m.mix().len() == BLOCK }
+        if g.status != .Playing { g = new_game(seed * 31 + n, seed % 3) }
+    }
+}

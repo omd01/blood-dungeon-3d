@@ -1,0 +1,252 @@
+/// Random levels: rooms, corridors, torches, and the maps of distance and light the graphics need.
+namespace dungeon3d
+
+/// Cells along each side of the map.
+pub const N: i64 = 32
+/// Points along each side of the distance map and of the light map.
+pub const FIELD: i64 = 512
+pub const LIGHT: i64 = 128
+
+@derive(Copy)
+pub struct Spot { x: f32, y: f32 }
+
+@derive(Copy)
+pub struct Room { x: i64, y: i64, w: i64, h: i64 }
+
+/// A torch on a wall. `face` is the angle pointing away from the wall.
+@derive(Copy)
+pub struct Torch { x: f32, y: f32, face: f32 }
+
+pub struct Level {
+    walls: Vec<u8>
+    rooms: Vec<Room>
+    torches: Vec<Torch>
+    /// Tells one level from another, so the graphics know when to load a new one.
+    stamp: u64
+}
+
+@derive(Copy)
+pub struct Hit { dist: f32, tile: u8, u: f32, side: bool }
+
+pub fn Room.center(r: Room) -> Spot {
+    Spot { x: (r.x + r.w / 2).to_f32() + 0.5, y: (r.y + r.h / 2).to_f32() + 0.5 }
+}
+
+@inline
+pub fn wall_at(walls: [u8], x: i64, y: i64) -> u8 {
+    if x < 0 || y < 0 || x >= N || y >= N { 1 } else { walls[(y * N + x).to_u64()] }
+}
+
+@inline
+pub fn cell_of(v: f32) -> i64 { v.floor().to_i64() }
+
+/// Follows a ray cell by cell to the first wall. `dist` is in units of the direction's length.
+pub fn cast(walls: [u8], x: f32, y: f32, dx: f32, dy: f32) -> Hit {
+    let mx = cell_of(x)
+    let my = cell_of(y)
+    let step_x: f32 = if dx == 0.0 { 1.0e9 } else { (1.0 / dx).abs() }
+    let step_y: f32 = if dy == 0.0 { 1.0e9 } else { (1.0 / dy).abs() }
+    let sx: i64 = if dx < 0.0 { -1 } else { 1 }
+    let sy: i64 = if dy < 0.0 { -1 } else { 1 }
+    let tx = if dx < 0.0 { (x - mx.to_f32()) * step_x } else { (mx.to_f32() + 1.0 - x) * step_x }
+    let ty = if dy < 0.0 { (y - my.to_f32()) * step_y } else { (my.to_f32() + 1.0 - y) * step_y }
+    let side = false
+    let dist: f32 = 0.0
+    for _ in 0..80 {
+        if tx < ty {
+            dist = tx
+            tx += step_x
+            mx += sx
+            side = false
+        } else {
+            dist = ty
+            ty += step_y
+            my += sy
+            side = true
+        }
+        let tile = wall_at(walls, mx, my)
+        if tile != 0 {
+            let along = if side { x + dx * dist } else { y + dy * dist }
+            return Hit { dist, tile, u: along - along.floor(), side }
+        }
+    }
+    Hit { dist: 99.0, tile: 1, u: 0.0, side }
+}
+
+pub fn sees(walls: [u8], ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    if ax == bx && ay == by { return true }
+    cast(walls, ax, ay, bx - ax, by - ay).dist >= 1.0
+}
+
+fn touches(a: Room, b: Room) -> bool {
+    a.x <= b.x + b.w && b.x <= a.x + a.w && a.y <= b.y + b.h && b.y <= a.y + a.h
+}
+
+fn dig(mut walls: Vec<u8>, x: i64, y: i64) {
+    if x > 0 && y > 0 && x < N - 1 && y < N - 1 { walls[(y * N + x).to_u64()] = 0 }
+}
+
+fn dig_wide(mut walls: Vec<u8>, x: i64, y: i64) {
+    dig(mut walls, x, y)
+    dig(mut walls, x + 1, y)
+    dig(mut walls, x, y + 1)
+    dig(mut walls, x + 1, y + 1)
+}
+
+pub fn make_level(mut rng: std.rand.Rng) -> Level {
+    let walls: Vec<u8> = Vec.filled((N * N).to_u64(), 1)
+    // Each 5 by 5 patch of wall gets one look, so neighbouring rooms differ.
+    let styles: Vec<u8> = []
+    for _ in 0..49 { styles.push((1 + rng.below(3)).to_u8()) }
+    for y in 0..N {
+        for x in 0..N {
+            let rune = rng.below(14) == 0
+            walls[(y * N + x).to_u64()] = if rune { 4 } else { styles[(y / 5 * 7 + x / 5).to_u64()] }
+        }
+    }
+    let rooms: Vec<Room> = []
+    for _ in 0..500 {
+        if rooms.len() >= 9 { break }
+        let w = rng.range_i64(4, 8)
+        let h = rng.range_i64(4, 8)
+        let room = Room { x: rng.range_i64(1, N - w - 1), y: rng.range_i64(1, N - h - 1), w, h }
+        let clash = false
+        for other in rooms { if touches(room, other) { clash = true } }
+        if clash { continue }
+        for y in room.y..(room.y + h) {
+            for x in room.x..(room.x + w) { dig(mut walls, x, y) }
+        }
+        if rooms.len() > 0 {
+            let last = rooms[rooms.len() - 1]
+            let x = last.x + last.w / 2
+            let y = last.y + last.h / 2
+            let bx = room.x + room.w / 2
+            let by = room.y + room.h / 2
+            while x != bx {
+                x += if bx > x { 1 } else { -1 }
+                dig_wide(mut walls, x, y)
+            }
+            while y != by {
+                y += if by > y { 1 } else { -1 }
+                dig_wide(mut walls, x, y)
+            }
+        }
+        rooms.push(room)
+    }
+    let torches: Vec<Torch> = []
+    // Up to one torch on each side of every room, wherever that side has a wall to hang it on.
+    for room in rooms {
+        let x = room.x + rng.range_i64(0, room.w)
+        let y = room.y + rng.range_i64(0, room.h)
+        for at in [(x, room.y), (x, room.y + room.h - 1), (room.x, y), (room.x + room.w - 1, y)] {
+            hang(walls, mut torches, at.0, at.1, 3.0)
+        }
+    }
+    // Then enough along the corridors that none of them is pitch black.
+    for y in 1..(N - 1) { for x in 1..(N - 1) { hang(walls, mut torches, x, y, 4.6) } }
+    Level { walls, rooms, torches, stamp: rng.below(1_000_000_000) + 1 }
+}
+
+/// Puts a torch in this cell if it touches a wall and no other torch is within `apart`.
+fn hang(walls: [u8], mut torches: Vec<Torch>, x: i64, y: i64, apart: f32) {
+    if wall_at(walls, x, y) != 0 { return }
+    let mx = x.to_f32() + 0.5
+    let my = y.to_f32() + 0.5
+    for t in torches { if (t.x - mx) * (t.x - mx) + (t.y - my) * (t.y - my) < apart * apart { return } }
+    for side in [(0i64, -1i64, 1.5708f32), (0, 1, -1.5708), (-1, 0, 0.0), (1, 0, 3.14159)] {
+        if wall_at(walls, x + side.0, y + side.1) != 0 {
+            torches.push(Torch { x: mx + side.0.to_f32() * 0.35, y: my + side.1.to_f32() * 0.35, face: side.2 })
+            return
+        }
+    }
+}
+
+/// How far each point of the map is from the nearest wall; below zero inside walls.
+pub fn distance_map(walls: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity((FIELD * FIELD).to_u64())
+    let per = FIELD / N
+    for j in 0..FIELD {
+        for i in 0..FIELD {
+            let x = (i.to_f32() + 0.5) / per.to_f32()
+            let y = (j.to_f32() + 0.5) / per.to_f32()
+            let cx = i / per
+            let cy = j / per
+            let inside = wall_at(walls, cx, cy) != 0
+            let best: f32 = if inside { 1.0 } else { 25.0 }
+            let ring: i64 = 1
+            let most: i64 = if inside { 1 } else { 5 }
+            while ring <= most {
+                for dy in -ring..(ring + 1) {
+                    for dx in -ring..(ring + 1) {
+                        if dx.abs() != ring && dy.abs() != ring { continue }
+                        if (wall_at(walls, cx + dx, cy + dy) != 0) == inside { continue }
+                        let bx = (cx + dx).to_f32()
+                        let by = (cy + dy).to_f32()
+                        let ox = std.f32.max(0.0, std.f32.max(bx - x, x - bx - 1.0))
+                        let oy = std.f32.max(0.0, std.f32.max(by - y, y - by - 1.0))
+                        best = std.f32.min(best, ox * ox + oy * oy)
+                    }
+                }
+                // Anything further out is at least this far away.
+                let sure = ring.to_f32()
+                if best <= sure * sure * 0.98 { break }
+                ring += 1
+            }
+            out.push(if inside { -best.sqrt() } else { best.sqrt() })
+        }
+    }
+    out
+}
+
+/// Two numbers per point: light straight from the torches, and light that bounced off the stone.
+pub fn light_map(walls: [u8], torches: [Torch]) -> Vec<f32> {
+    let cells = (LIGHT * LIGHT).to_u64()
+    let per = LIGHT / N
+    let direct: Vec<f32> = Vec.filled(cells, 0.0)
+    let open: Vec<bool> = Vec.filled(cells, false)
+    for j in 0..LIGHT { for i in 0..LIGHT { open[(j * LIGHT + i).to_u64()] = wall_at(walls, i / per, j / per) == 0 } }
+    for t in torches {
+        let cx = (t.x * per.to_f32()).to_i64()
+        let cy = (t.y * per.to_f32()).to_i64()
+        let reach = 7 * per
+        for j in std.num.max(0, cy - reach)..std.num.min(LIGHT, cy + reach) {
+            for i in std.num.max(0, cx - reach)..std.num.min(LIGHT, cx + reach) {
+                if !open[(j * LIGHT + i).to_u64()] { continue }
+                let x = (i.to_f32() + 0.5) / per.to_f32()
+                let y = (j.to_f32() + 0.5) / per.to_f32()
+                let d2 = (x - t.x) * (x - t.x) + (y - t.y) * (y - t.y)
+                if d2 > 45.0 || !sees(walls, t.x, t.y, x, y) { continue }
+                let fade = 1.0 - d2 / 45.0
+                direct[(j * LIGHT + i).to_u64()] += fade * fade / (0.6 + d2)
+            }
+        }
+    }
+    // Bounced light spreads through open space and round corners, but not through walls.
+    let soft = direct.clone()
+    for _ in 0..26 {
+        let next = soft.clone()
+        for j in 1..(LIGHT - 1) {
+            for i in 1..(LIGHT - 1) {
+                let at = j * LIGHT + i
+                let sum: f32 = 0.0
+                let n: f32 = 0.0
+                for step in [1i64, -1, LIGHT, -LIGHT] {
+                    let to = (at + step).to_u64()
+                    if open[to] {
+                        sum += soft[to]
+                        n += 1.0
+                    }
+                }
+                // Walls copy the light beside them, so surfaces never sample darkness.
+                if n > 0.0 { next[at.to_u64()] = if open[at.to_u64()] { sum / n * 0.93 + direct[at.to_u64()] * 0.07 } else { sum / n } }
+            }
+        }
+        soft = next
+    }
+    let out: Vec<f32> = Vec.with_capacity(cells * 2)
+    for k in 0..cells {
+        out.push(if open[k] { direct[k] } else { soft[k] })
+        out.push(soft[k])
+    }
+    out
+}

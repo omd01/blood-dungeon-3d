@@ -1,0 +1,115 @@
+/// After the scene: smoothing over time, particles, film-like colour, and the text on top.
+namespace dungeon3d
+
+/// Blends each frame with the last, following the camera, which removes grain and jagged edges.
+pub const SMOOTH_FS: str = r"
+in vec2 uv;
+out vec4 color;
+uniform sampler2D now, before;
+uniform vec4 cam, look, camOld, lookOld, screen;
+vec3 weigh(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); }
+vec3 back(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 0.001); }
+void main() {
+    ivec2 i = ivec2(gl_FragCoord.xy);
+    vec4 c = texelFetch(now, i, 0);
+    vec3 lo = vec3(9), hi = vec3(0), mean = vec3(0), sq = vec3(0);
+    float t = c.a;
+    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+        vec4 s = texelFetch(now, clamp(i + ivec2(x, y), ivec2(0), ivec2(screen.xy) - 1), 0);
+        vec3 k = weigh(s.rgb); mean += k; sq += k * k; lo = min(lo, k); hi = max(hi, k);
+        if (s.a > 0.0 && t > 0.0) t = min(t, s.a);
+    }
+    mean /= 9.0; vec3 dev = sqrt(max(sq / 9.0 - mean * mean, 0.0));
+    vec2 old = uv;
+    if (t > 0.0) {
+        vec2 q = (gl_FragCoord.xy * 2.0 - screen.xy) / screen.y;
+        float r = look.z; q = mat2(cos(r), sin(r), -sin(r), cos(r)) * q;
+        float cy = cos(look.x), sy = sin(look.x), cp = cos(look.y), sp = sin(look.y);
+        vec3 rd = normalize(vec3(cy * cp, sy * cp, sp) * look.w + vec3(-sy, cy, 0) * q.x + vec3(-cy * sp, -sy * sp, cp) * q.y);
+        vec3 p = cam.xyz + rd * t - camOld.xyz;
+        cy = cos(lookOld.x); sy = sin(lookOld.x); cp = cos(lookOld.y); sp = sin(lookOld.y);
+        float z = dot(p, vec3(cy * cp, sy * cp, sp));
+        vec2 o = vec2(dot(p, vec3(-sy, cy, 0)), dot(p, vec3(-cy * sp, -sy * sp, cp))) * lookOld.w / max(z, 0.001);
+        r = -lookOld.z; o = mat2(cos(r), sin(r), -sin(r), cos(r)) * o;
+        old = z > 0.0 ? (o * screen.y / screen.xy) * 0.5 + 0.5 : vec2(-1);
+    }
+    float keep = t > 0.0 ? 0.9 : 0.72;
+    if (any(lessThan(old, vec2(0))) || any(greaterThan(old, vec2(1))) || screen.z < 1.5) keep = 0.0;
+    vec3 h = weigh(max(texture(before, old).rgb, 0.0));
+    h = clamp(h, max(lo, mean - dev * 1.4), min(hi, mean + dev * 1.4));
+    color = vec4(back(mix(weigh(c.rgb), h, keep)), c.a);
+}"
+
+pub const BITS_VS: str = r"
+layout(location = 0) in vec4 a;
+layout(location = 1) in vec4 b;
+out vec4 tint; out vec2 at; flat out float depth;
+void main() { gl_Position = vec4(a.xy, 0.0, 1.0); at = vec2((gl_VertexID % 6 == 1 || gl_VertexID % 6 == 2 || gl_VertexID % 6 == 4) ? 1.0 : -1.0, (gl_VertexID % 6 == 2 || gl_VertexID % 6 == 4 || gl_VertexID % 6 == 5) ? 1.0 : -1.0); depth = a.z; tint = b; }"
+
+pub const BITS_FS: str = r"
+in vec4 tint; in vec2 at; flat in float depth;
+out vec4 color;
+uniform sampler2D scene;
+void main() {
+    float t = texelFetch(scene, ivec2(gl_FragCoord.xy), 0).a;
+    if (t < 0.0) discard;
+    float soft = clamp((t - depth) * 8.0 + 0.2, 0.0, 1.0);
+    float a = smoothstep(1.0, 0.35, length(at)) * tint.a * soft;
+    if (a < 0.004) discard;
+    color = vec4(tint.rgb, a);
+}"
+
+pub const FILM_FS: str = r"
+in vec2 uv;
+out vec4 color;
+uniform sampler2D scene;
+uniform vec4 screen;  // width, height, time, frame
+uniform vec4 mood;    // hurt, low health, fade to black, brightness
+uniform vec4 lens;    // aiming, death, 0, 0
+float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec3 film(vec3 x) {
+    x = mat3(0.59719, 0.07600, 0.02840, 0.35458, 0.90834, 0.13383, 0.04823, 0.01566, 0.83777) * x;
+    x = (x * (x + 0.0245786) - 0.000090537) / (x * (0.983729 * x + 0.4329510) + 0.238081);
+    return clamp(mat3(1.60475, -0.10208, -0.00327, -0.53108, 1.10813, -0.07276, -0.07367, -0.00605, 1.07602) * x, 0.0, 1.0);
+}
+void main() {
+    vec2 c = uv - 0.5, px = 1.0 / vec2(textureSize(scene, 0));
+    float edge = dot(c, c);
+    vec2 shift = c * edge * (0.006 + 0.02 * mood.x);
+    vec3 s = vec3(textureLod(scene, uv + shift, 0.0).r, textureLod(scene, uv, 0.0).g, textureLod(scene, uv - shift, 0.0).b);
+    // Sharpen a little to undo the softness of the smoothing pass.
+    vec3 round_ = (textureLod(scene, uv + vec2(px.x, 0), 0.0).rgb + textureLod(scene, uv - vec2(px.x, 0), 0.0).rgb + textureLod(scene, uv + vec2(0, px.y), 0.0).rgb + textureLod(scene, uv - vec2(0, px.y), 0.0).rgb) * 0.25;
+    s = max(s + clamp(s - round_, -0.35 * s, 0.35 * s) * 0.75, 0.0);
+    // Bright things bleed light into the lens.
+    vec3 bloom = vec3(0); float w = 0.0;
+    for (int i = 2; i < 8; i++) {
+        vec2 o = px * exp2(float(i)) * 0.5; float k = 1.0 / float(i);
+        bloom += k * 0.25 * (textureLod(scene, uv + o, float(i)).rgb + textureLod(scene, uv - o, float(i)).rgb + textureLod(scene, uv + vec2(o.x, -o.y), float(i)).rgb + textureLod(scene, uv + vec2(-o.x, o.y), float(i)).rgb);
+        w += k;
+    }
+    s = mix(s, bloom / w, 0.10);
+    s *= mood.w * 2.0;
+    float grey = dot(s, vec3(0.2126, 0.7152, 0.0722));
+    s = mix(vec3(grey), s, mix(0.93, 0.25, max(lens.y, mood.y * 0.6)));
+    s *= 1.0 - edge * (0.95 + 0.7 * lens.x);
+    s = film(s);
+    s = pow(s, vec3(1.0 / 2.2));
+    s = mix(s, s * s * (3.0 - 2.0 * s), 0.22);
+    float blood = smoothstep(0.12, 0.62, edge * (1.3 + mood.x) + (hash(floor(uv * 90.0)) - 0.5) * 0.03) * clamp(mood.x + mood.y * (0.5 + 0.2 * sin(screen.z * 5.0)), 0.0, 1.0);
+    s = mix(s, vec3(0.32, 0.0, 0.0) * (0.5 + s), blood * 0.85);
+    s += (hash(gl_FragCoord.xy + fract(screen.z) * 311.0) - 0.5) * 0.022;
+    color = vec4(s * (1.0 - mood.z), 1.0);
+}"
+
+pub const TEXT_VS: str = r"
+layout(location = 0) in vec4 a;
+layout(location = 1) in vec4 b;
+out vec2 at; out vec4 tint;
+void main() { gl_Position = vec4(a.x * 2.0 - 1.0, 1.0 - a.y * 2.0, 0.0, 1.0); at = a.zw; tint = b; }"
+
+/// Text and flat shapes. A negative picture place means a plain filled shape.
+pub const TEXT_FS: str = r"
+in vec2 at; in vec4 tint;
+out vec4 color;
+uniform sampler2D font;
+void main() { float k = at.x < 0.0 ? 1.0 : texture(font, at).r; color = vec4(tint.rgb, tint.a * k); }"

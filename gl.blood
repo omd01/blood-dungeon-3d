@@ -1,0 +1,256 @@
+/// OpenGL: the functions Windows hands out at run time, and small helpers around them.
+namespace dungeon3d
+
+extern service GlCore {
+    fn proc(name: std.ffi.CStr) -> u64 = "wglGetProcAddress"
+    fn string(which: u32) -> std.ffi.CStr = "glGetString"
+    fn error() -> u32 = "glGetError"
+    fn finish() = "glFinish"
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "glViewport"
+    fn draw(mode: u32, first: i32, count: i32) = "glDrawArrays"
+    fn enable(what: u32) = "glEnable"
+    fn disable(what: u32) = "glDisable"
+    fn blend(src: u32, dst: u32) = "glBlendFunc"
+    fn gen_textures(n: i32, mut id: u32) = "glGenTextures"
+    fn delete_textures(n: i32, @ptr ids: [u32]) = "glDeleteTextures"
+    fn bind(target: u32, id: u32) = "glBindTexture"
+    fn tex_param(target: u32, name: u32, value: i32) = "glTexParameteri"
+    fn tex_floats(target: u32, level: i32, inner: i32, w: i32, h: i32, border: i32, format: u32, kind: u32, @ptr data: Option<[f32]>) = "glTexImage2D"
+    fn read(x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, @ptr mut out: [u32]) = "glReadPixels"
+}
+
+/// Newer functions have no fixed address: each call goes through a pointer looked up at start.
+extern service GlCall {
+    @indirect fn make(fp: u64) -> u32
+    @indirect fn make_of(fp: u64, a: u32) -> u32
+    @indirect fn one(fp: u64, a: u32)
+    @indirect fn two(fp: u64, a: u32, b: u32)
+    @indirect fn gen(fp: u64, n: i32, mut id: u32)
+    @indirect fn source(fp: u64, shader: u32, count: i32, @ptr text: [u64], lengths: u64)
+    @indirect fn query(fp: u64, a: u32, what: u32, mut out: i32)
+    @indirect fn log(fp: u64, a: u32, max: i32, mut len: i32, @ptr mut out: [u8])
+    @indirect fn locate(fp: u64, program: u32, name: std.ffi.CStr) -> i32
+    @indirect fn set_int(fp: u64, at: i32, v: i32)
+    @indirect fn set_floats(fp: u64, at: i32, count: i32, @ptr v: [f32])
+    @indirect fn attach(fp: u64, target: u32, slot: u32, kind: u32, tex: u32, level: i32)
+    @indirect fn attach_layer(fp: u64, target: u32, slot: u32, tex: u32, level: i32, layer: i32)
+    @indirect fn buffer(fp: u64, target: u32, bytes: i64, @ptr data: [f32], usage: u32)
+    @indirect fn attrib(fp: u64, at: u32, size: i32, kind: u32, norm: u8, stride: i32, offset: u64)
+    @indirect fn tex3(fp: u64, target: u32, level: i32, inner: i32, w: i32, h: i32, d: i32, border: i32, format: u32, kind: u32, data: u64)
+    @indirect fn swap_every(fp: u64, frames: i32) -> i32
+}
+
+pub const TEX_2D: u32 = 0x0DE1
+pub const TEX_ARRAY: u32 = 0x8C1A
+pub const FRAMEBUFFER: u32 = 0x8D40
+const FLOAT: u32 = 0x1406
+const RGBA: u32 = 0x1908
+const REPEAT: i32 = 0x2901
+const CLAMP: i32 = 0x812F
+const LINEAR: i32 = 0x2601
+const LINEAR_MIPS: i32 = 0x2703
+
+/// The addresses of the functions the game uses.
+@derive(Copy)
+pub struct Gl {
+    create_shader: u64, shader_source: u64, compile: u64, shader_info: u64, shader_log: u64,
+    create_program: u64, attach_shader: u64, link: u64, program_info: u64, program_log: u64,
+}
+
+/// The rest of the addresses, kept apart so that each struct stays small.
+@derive(Copy)
+pub struct GlState {
+    use_program: u64, locate: u64, int: u64, float: u64, vec4: u64, active: u64, mips: u64,
+}
+
+@derive(Copy)
+pub struct GlObjects {
+    gen_frames: u64, bind_frame: u64, attach: u64, attach_layer: u64,
+    gen_arrays: u64, bind_array: u64, gen_buffers: u64, bind_buffer: u64,
+}
+
+@derive(Copy)
+pub struct Api { gl: Gl, state: GlState, objects: GlObjects, buffer: u64, attrib: u64, enable_attrib: u64, tex3: u64 }
+
+pub fn load_api() -> Api needs { GlCore } {
+    Api {
+        gl: Gl {
+            create_shader: GlCore.proc(c"glCreateShader"),
+            shader_source: GlCore.proc(c"glShaderSource"),
+            compile: GlCore.proc(c"glCompileShader"),
+            shader_info: GlCore.proc(c"glGetShaderiv"),
+            shader_log: GlCore.proc(c"glGetShaderInfoLog"),
+            create_program: GlCore.proc(c"glCreateProgram"),
+            attach_shader: GlCore.proc(c"glAttachShader"),
+            link: GlCore.proc(c"glLinkProgram"),
+            program_info: GlCore.proc(c"glGetProgramiv"),
+            program_log: GlCore.proc(c"glGetProgramInfoLog"),
+        },
+        state: GlState {
+            use_program: GlCore.proc(c"glUseProgram"),
+            locate: GlCore.proc(c"glGetUniformLocation"),
+            int: GlCore.proc(c"glUniform1i"),
+            float: GlCore.proc(c"glUniform1fv"),
+            vec4: GlCore.proc(c"glUniform4fv"),
+            active: GlCore.proc(c"glActiveTexture"),
+            mips: GlCore.proc(c"glGenerateMipmap"),
+        },
+        objects: GlObjects {
+            gen_frames: GlCore.proc(c"glGenFramebuffers"),
+            bind_frame: GlCore.proc(c"glBindFramebuffer"),
+            attach: GlCore.proc(c"glFramebufferTexture2D"),
+            attach_layer: GlCore.proc(c"glFramebufferTextureLayer"),
+            gen_arrays: GlCore.proc(c"glGenVertexArrays"),
+            bind_array: GlCore.proc(c"glBindVertexArray"),
+            gen_buffers: GlCore.proc(c"glGenBuffers"),
+            bind_buffer: GlCore.proc(c"glBindBuffer"),
+        },
+        buffer: GlCore.proc(c"glBufferData"),
+        attrib: GlCore.proc(c"glVertexAttribPointer"),
+        enable_attrib: GlCore.proc(c"glEnableVertexAttribArray"),
+        tex3: GlCore.proc(c"glTexImage3D"),
+    }
+}
+
+/// Why the graphics card refused a program.
+pub struct GlError { what: str }
+
+fn Api.compile(a: Api, kind: u32, parts: [str]) -> u32 needs { GlCall, std.Unsafe } fails { GlError } {
+    let id = GlCall.make_of(a.gl.create_shader, kind)
+    let text = std.text.join(parts.to_vec(), "\n")
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(text) catch { std.Malformed { .. } => fail GlError { what: "a shader holds a zero byte" } }
+        GlCall.source(a.gl.shader_source, id, 1, [c.as_ptr()], 0)
+        GlCall.one(a.gl.compile, id)
+    }
+    let ok: i32 = 0
+    GlCall.query(a.gl.shader_info, id, 0x8B81, mut ok)
+    if ok == 0 { fail GlError { what: a.log_of(a.gl.shader_log, id) } }
+    id
+}
+
+fn Api.log_of(_a: Api, fp: u64, id: u32) -> str needs { GlCall, std.Unsafe } {
+    let out: Vec<u8> = Vec.filled(4000, 0)
+    let len: i32 = 0
+    GlCall.log(fp, id, 4000, mut len, mut out)
+    out.truncate(len.to_u64())
+    std.text.from_utf8(out) ?? "unreadable shader log"
+}
+
+pub fn Api.program(a: Api, vertex: [str], fragment: [str]) -> u32 needs { GlCall, std.Unsafe } fails { GlError } {
+    let id = GlCall.make(a.gl.create_program)
+    GlCall.two(a.gl.attach_shader, id, a.compile(0x8B31, vertex)?)
+    GlCall.two(a.gl.attach_shader, id, a.compile(0x8B30, fragment)?)
+    GlCall.one(a.gl.link, id)
+    let ok: i32 = 0
+    GlCall.query(a.gl.program_info, id, 0x8B82, mut ok)
+    if ok == 0 { fail GlError { what: a.log_of(a.gl.program_log, id) } }
+    id
+}
+
+pub fn Api.use_program(a: Api, id: u32) needs { GlCall, std.Unsafe } { GlCall.one(a.state.use_program, id) }
+
+pub fn Api.set1(a: Api, program: u32, name: std.ffi.CStr, v: f32) needs { GlCall, std.Unsafe } {
+    GlCall.set_floats(a.state.float, GlCall.locate(a.state.locate, program, name), 1, [v])
+}
+
+/// Sends one or more groups of four numbers.
+pub fn Api.set4(a: Api, program: u32, name: std.ffi.CStr, v: [f32]) needs { GlCall, std.Unsafe } {
+    if v.len() == 0 { return }
+    GlCall.set_floats(a.state.vec4, GlCall.locate(a.state.locate, program, name), (v.len() / 4).to_i32(), v)
+}
+
+/// Puts a texture in a numbered slot and tells the program where to find it.
+pub fn Api.set_texture(a: Api, program: u32, name: std.ffi.CStr, slot: u32, target: u32, id: u32) needs { GlCore, GlCall, std.Unsafe } {
+    GlCall.one(a.state.active, 0x84C0 + slot)
+    GlCore.bind(target, id)
+    GlCall.set_int(a.state.int, GlCall.locate(a.state.locate, program, name), slot.to_i32())
+}
+
+/// A picture the graphics card can draw into. `format` is the internal format, such as RGBA16F.
+@derive(Copy)
+pub struct Target { tex: u32, frame: u32, w: i32, h: i32 }
+
+pub fn Api.target(a: Api, w: i32, h: i32, format: i32, mips: bool) -> Target needs { GlCore, GlCall, std.Unsafe } {
+    let tex: u32 = 0
+    GlCore.gen_textures(1, mut tex)
+    GlCall.one(a.state.active, 0x84C0)
+    GlCore.bind(TEX_2D, tex)
+    GlCore.tex_floats(TEX_2D, 0, format, w, h, 0, RGBA, FLOAT, .None)
+    GlCore.tex_param(TEX_2D, 0x2801, if mips { LINEAR_MIPS } else { LINEAR })
+    GlCore.tex_param(TEX_2D, 0x2800, LINEAR)
+    GlCore.tex_param(TEX_2D, 0x2802, CLAMP)
+    GlCore.tex_param(TEX_2D, 0x2803, CLAMP)
+    let frame: u32 = 0
+    GlCall.gen(a.objects.gen_frames, 1, mut frame)
+    GlCall.two(a.objects.bind_frame, FRAMEBUFFER, frame)
+    GlCall.attach(a.objects.attach, FRAMEBUFFER, 0x8CE0, TEX_2D, tex, 0)
+    Target { tex, frame, w, h }
+}
+
+pub fn Api.draw_to(a: Api, t: Target) needs { GlCore, GlCall, std.Unsafe } {
+    GlCall.two(a.objects.bind_frame, FRAMEBUFFER, t.frame)
+    GlCore.viewport(0, 0, t.w, t.h)
+}
+
+pub fn Api.make_mips(a: Api, target: u32, id: u32) needs { GlCore, GlCall, std.Unsafe } {
+    GlCall.one(a.state.active, 0x84C0)
+    GlCore.bind(target, id)
+    GlCall.one(a.state.mips, target)
+}
+
+/// Uploads a grid of numbers as a smoothly sampled texture with `parts` numbers per point.
+pub fn Api.upload(a: Api, mut tex: u32, w: i32, h: i32, parts: i32, data: [f32]) needs { GlCore, GlCall, std.Unsafe } {
+    if tex == 0 { GlCore.gen_textures(1, mut tex) }
+    GlCall.one(a.state.active, 0x84C0)
+    GlCore.bind(TEX_2D, tex)
+    let inner: i32 = if parts == 1 { 0x822E } else if parts == 2 { 0x8230 } else { 0x8814 }
+    let format: u32 = if parts == 1 { 0x1903 } else if parts == 2 { 0x8227 } else { RGBA }
+    GlCore.tex_floats(TEX_2D, 0, inner, w, h, 0, format, FLOAT, .Some(data))
+    for p in [0x2801u32, 0x2800] { GlCore.tex_param(TEX_2D, p, LINEAR) }
+    for p in [0x2802u32, 0x2803] { GlCore.tex_param(TEX_2D, p, CLAMP) }
+}
+
+/// An empty stack of repeating square pictures with mipmaps, for materials.
+pub fn Api.texture_stack(a: Api, size: i32, layers: i32) -> u32 needs { GlCore, GlCall, std.Unsafe } {
+    let tex: u32 = 0
+    GlCore.gen_textures(1, mut tex)
+    GlCall.one(a.state.active, 0x84C0)
+    GlCore.bind(TEX_ARRAY, tex)
+    GlCall.tex3(a.tex3, TEX_ARRAY, 0, 0x8058, size, size, layers, 0, RGBA, 0x1401, 0)
+    GlCore.tex_param(TEX_ARRAY, 0x2801, LINEAR_MIPS)
+    GlCore.tex_param(TEX_ARRAY, 0x2800, LINEAR)
+    GlCore.tex_param(TEX_ARRAY, 0x2802, REPEAT)
+    GlCore.tex_param(TEX_ARRAY, 0x2803, REPEAT)
+    GlCore.tex_param(TEX_ARRAY, 0x84FE, 8)
+    tex
+}
+
+/// A buffer of vertices, each eight numbers: place, size of the picture part, colour.
+@derive(Copy)
+pub struct Mesh { array: u32, buffer: u32 }
+
+pub fn Api.mesh(a: Api) -> Mesh needs { GlCall, std.Unsafe } {
+    let array: u32 = 0
+    GlCall.gen(a.objects.gen_arrays, 1, mut array)
+    GlCall.one(a.objects.bind_array, array)
+    let buffer: u32 = 0
+    GlCall.gen(a.objects.gen_buffers, 1, mut buffer)
+    GlCall.two(a.objects.bind_buffer, 0x8892, buffer)
+    GlCall.attrib(a.attrib, 0, 4, FLOAT, 0, 32, 0)
+    GlCall.one(a.enable_attrib, 0)
+    GlCall.attrib(a.attrib, 1, 4, FLOAT, 0, 32, 16)
+    GlCall.one(a.enable_attrib, 1)
+    Mesh { array, buffer }
+}
+
+pub fn Api.draw_mesh(a: Api, m: Mesh, v: [f32]) needs { GlCore, GlCall, std.Unsafe } {
+    if v.len() == 0 { return }
+    GlCall.one(a.objects.bind_array, m.array)
+    GlCall.two(a.objects.bind_buffer, 0x8892, m.buffer)
+    GlCall.buffer(a.buffer, 0x8892, (v.len() * 4).to_i64(), v, 0x88E0)
+    GlCore.draw(4, 0, (v.len() / 8).to_i32())
+}
+
+/// Runs the current program once for every pixel of the current target.
+pub fn full_screen() needs { GlCore } { GlCore.draw(4, 0, 3) }

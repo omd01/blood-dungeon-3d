@@ -1,0 +1,261 @@
+/// The few Windows calls the game needs: a window with a graphics card behind it, keys, the mouse and letters.
+namespace dungeon3d
+
+@repr(C) @derive(Copy)
+pub struct Point { x: i32 = 0, y: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Rect { left: i32 = 0, top: i32 = 0, right: i32 = 0, bottom: i32 = 0 }
+
+@repr(C) @derive(Copy)
+pub struct Message {
+    window: u64 = 0
+    kind: u32 = 0
+    pad: u32 = 0
+    wparam: u64 = 0
+    lparam: i64 = 0
+    time: u32 = 0
+    x: i32 = 0
+    y: i32 = 0
+    extra: u32 = 0
+}
+
+@repr(C)
+pub struct WindowClass {
+    style: u32
+    pad: u32 = 0
+    proc: u64
+    class_extra: i32 = 0
+    window_extra: i32 = 0
+    instance: u64
+    icon: u64 = 0
+    cursor: u64
+    background: u64 = 0
+    menu: u64 = 0
+    name: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct BitmapHeader {
+    size: u32 = 40
+    width: i32
+    height: i32
+    planes: u16 = 1
+    bits: u16 = 32
+    compression: u32 = 0
+    image_size: u32 = 0
+    x_per_meter: i32 = 0
+    y_per_meter: i32 = 0
+    used: u32 = 0
+    important: u32 = 0
+}
+
+/// What the window's picture is made of: 32 bit colour, drawn by the graphics card in two buffers.
+@repr(C) @derive(Copy)
+pub struct PixelFormat {
+    size: u16 = 40
+    version: u16 = 1
+    flags: u32 = 0x25
+    kind: u8 = 0
+    color_bits: u8 = 32
+    skip: [u8; 13] = [0; 13]
+    depth_bits: u8 = 0
+    stencil_bits: u8 = 0
+    aux: u8 = 0
+    layer: u8 = 0
+    reserved: u8 = 0
+    masks: [u32; 3] = [0; 3]
+}
+
+/// Asks Windows for the mouse's own movements, before pointer speed and acceleration.
+@repr(C) @derive(Copy)
+pub struct RawDevice { page: u16 = 1, usage: u16 = 2, flags: u32 = 0, window: u64 = 0 }
+
+/// Window, module and cursor handles are plain numbers here; Windows checks them itself.
+extern service Win32 {
+    fn module(name: u64) -> u64 = "GetModuleHandleA"
+    fn proc_address(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn sleep(ms: u32) = "Sleep"
+    fn register_class(c: WindowClass) -> u16 = "RegisterClassA"
+    fn create_window(ex: u32, class: std.ffi.CStr, title: std.ffi.CStr, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExA"
+    fn destroy_window(window: u64) -> i32 = "DestroyWindow"
+    fn is_window(window: u64) -> i32 = "IsWindow"
+    fn peek_message(mut m: Message, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageA"
+    fn translate(m: Message) -> i32 = "TranslateMessage"
+    fn dispatch(m: Message) -> i64 = "DispatchMessageA"
+    fn get_dc(window: u64) -> u64 = "GetDC"
+    fn client_rect(window: u64, mut r: Rect) -> i32 = "GetClientRect"
+    fn adjust_rect(mut r: Rect, style: u32, menu: i32) -> i32 = "AdjustWindowRect"
+    fn metric(index: i32) -> i32 = "GetSystemMetrics"
+    fn key_state(key: i32) -> i16 = "GetAsyncKeyState"
+    fn foreground() -> u64 = "GetForegroundWindow"
+    fn cursor_pos(mut p: Point) -> i32 = "GetCursorPos"
+    fn set_cursor_pos(x: i32, y: i32) -> i32 = "SetCursorPos"
+    fn client_to_screen(window: u64, mut p: Point) -> i32 = "ClientToScreen"
+    fn show_cursor(show: i32) -> i32 = "ShowCursor"
+    fn load_cursor(instance: u64, id: u64) -> u64 = "LoadCursorA"
+    fn dpi_aware() -> i32 = "SetProcessDPIAware"
+    fn timer_period(ms: u32) -> u32 = "timeBeginPeriod"
+    fn load_library(name: std.ffi.CStr) -> u64 = "LoadLibraryA"
+    fn choose_format(dc: u64, p: PixelFormat) -> i32 = "ChoosePixelFormat"
+    fn set_format(dc: u64, i: i32, p: PixelFormat) -> i32 = "SetPixelFormat"
+    fn swap(dc: u64) -> i32 = "SwapBuffers"
+    fn gl_create(dc: u64) -> u64 = "wglCreateContext"
+    fn gl_current(dc: u64, ctx: u64) -> i32 = "wglMakeCurrent"
+    fn raw_devices(d: RawDevice, count: u32, size: u32) -> i32 = "RegisterRawInputDevices"
+    fn raw_data(handle: i64, what: u32, @ptr mut out: [u32], mut size: u32, header: u32) -> u32 = "GetRawInputData"
+    fn clip_cursor(@ptr r: Option<[i32]>) -> i32 = "ClipCursor"
+    fn screen_to_client(window: u64, mut p: Point) -> i32 = "ScreenToClient"
+    fn set_style(window: u64, index: i32, style: i64) -> i64 = "SetWindowLongPtrA"
+    fn set_pos(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos"
+    fn set_front(window: u64) -> i32 = "SetForegroundWindow"
+    fn no_ghost() = "DisableProcessWindowsGhosting"
+    fn message_box(window: u64, text: std.ffi.CStr, title: std.ffi.CStr, kind: u32) -> i32 = "MessageBoxA"
+    fn module_file(module: u64, @ptr mut out: [u8], max: u32) -> u32 = "GetModuleFileNameA"
+}
+
+/// Drawing letters into memory, to make the picture the game takes its text from.
+extern service Gdi {
+    fn memory_dc(dc: u64) -> u64 = "CreateCompatibleDC"
+    fn bitmap(dc: u64, w: i32, h: i32) -> u64 = "CreateCompatibleBitmap"
+    fn select(dc: u64, thing: u64) -> u64 = "SelectObject"
+    fn font(h: i32, w: i32, a: i32, b: i32, weight: i32, italic: u32, under: u32, strike: u32, chars: u32, out: u32, clip: u32, quality: u32, pitch: u32, face: std.ffi.CStr) -> u64 = "CreateFontA"
+    fn text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
+    fn back_color(dc: u64, color: u32) -> u32 = "SetBkColor"
+    fn text(dc: u64, x: i32, y: i32, @ptr s: [u8], count: i32) -> i32 = "TextOutA"
+    fn extent(dc: u64, @ptr s: [u8], count: i32, mut size: Point) -> i32 = "GetTextExtentPoint32A"
+    fn bits(dc: u64, bitmap: u64, first: u32, lines: u32, @ptr mut out: [u32], mut header: BitmapHeader, usage: u32) -> i32 = "GetDIBits"
+    fn delete(thing: u64) -> i32 = "DeleteObject"
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC"
+}
+
+const FRAMED: u32 = 0x00CF0000
+const BARE: u32 = 0x80000000
+const VISIBLE: u32 = 0x10000000
+
+@derive(Copy)
+pub struct Window { handle: u64, dc: u64 }
+
+/// How the mouse has moved, in its own small steps, since it was last looked at.
+@derive(Copy)
+pub struct Mouse { dx: i32 = 0, dy: i32 = 0, wheel: i32 = 0, abs_x: i32 = -1, abs_y: i32 = -1 }
+
+/// Opens a centred window whose inside is `w` by `h`, ready for the graphics card. `DefWindowProcA`
+/// handles every message, so closing the window destroys it and `Window.pump` then answers false.
+pub fn Window.open(w: i32, h: i32, visible: bool) -> Option<Window> needs { Win32 } {
+    let _ = Win32.dpi_aware()
+    let _ = Win32.timer_period(1)
+    // The first start compiles for some seconds; Windows should not call that a hang.
+    Win32.no_ghost()
+    // On laptops with two graphics cards, loading NVIDIA's library first picks the fast one.
+    let _ = Win32.load_library(c"nvapi64.dll")
+    let instance = Win32.module(0)
+    let class = c"BloodDungeon3D"
+    let proc = Win32.proc_address(Win32.module(c"user32.dll".as_ptr()), c"DefWindowProcA")
+    if proc == 0 { return .None }
+    let _ = Win32.register_class(WindowClass {
+        style: 0x23,
+        proc,
+        instance,
+        cursor: Win32.load_cursor(0, 32512),
+        name: class.as_ptr(),
+    })
+    let style = if visible { FRAMED | VISIBLE } else { FRAMED }
+    let r = Rect { right: w, bottom: h }
+    let _ = Win32.adjust_rect(mut r, style, 0)
+    let full_w = r.right - r.left
+    let full_h = r.bottom - r.top
+    let x = std.num.max(0, (Win32.metric(0) - full_w) / 2)
+    let y = std.num.max(0, (Win32.metric(1) - full_h) / 2)
+    let handle = Win32.create_window(0, class, c"Blood Dungeon 3D", style, x, y, full_w, full_h, 0, 0, instance, 0)
+    if handle == 0 { return .None }
+    let dc = Win32.get_dc(handle)
+    let p = PixelFormat {}
+    if Win32.set_format(dc, Win32.choose_format(dc, p), p) == 0 { return .None }
+    if Win32.gl_current(dc, Win32.gl_create(dc)) == 0 { return .None }
+    let _ = Win32.raw_devices(RawDevice {}, 1, 16)
+    .Some(Window { handle, dc })
+}
+
+/// Fills the whole screen, or goes back to a window with a frame.
+pub fn Window.fill_screen(w: Window, full: bool) needs { Win32 } {
+    let sw = Win32.metric(0)
+    let sh = Win32.metric(1)
+    if full {
+        let _ = Win32.set_style(w.handle, -16, (BARE | VISIBLE).to_i64())
+        let _ = Win32.set_pos(w.handle, 0, 0, 0, sw, sh, 0x60)
+    } else {
+        let _ = Win32.set_style(w.handle, -16, (FRAMED | VISIBLE).to_i64())
+        let _ = Win32.set_pos(w.handle, 0, sw / 8, sh / 10, sw * 3 / 4, sh * 4 / 5, 0x60)
+    }
+}
+
+/// Handles waiting messages and adds up mouse movement. Answers false once the window has been closed.
+pub fn Window.pump(w: Window, mut mouse: Mouse) -> bool needs { Win32 } {
+    let m = Message {}
+    let data: [u32; 16] = [0; 16]
+    while Win32.peek_message(mut m, 0, 0, 0, 1) != 0 {
+        if m.kind == 0xFF {
+            let size: u32 = 64
+            if Win32.raw_data(m.lparam, 0x10000003, mut data, mut size, 24) >= 44 && data[0] == 0 {
+                let x = signed(data[9])
+                let y = signed(data[10])
+                if data[6] & 1 != 0 {
+                    // Remote desktops and drawing tablets report places instead of movements.
+                    if mouse.abs_x >= 0 {
+                        mouse.dx += (x - mouse.abs_x) * Win32.metric(0) / 65536
+                        mouse.dy += (y - mouse.abs_y) * Win32.metric(1) / 65536
+                    }
+                    mouse.abs_x = x
+                    mouse.abs_y = y
+                } else {
+                    mouse.dx += x
+                    mouse.dy += y
+                }
+                if data[7] & 0x400 != 0 { mouse.wheel += if data[7] >> 31 != 0 { -1 } else { 1 } }
+            }
+        }
+        let _ = Win32.translate(m)
+        let _ = Win32.dispatch(m)
+    }
+    Win32.is_window(w.handle) != 0
+}
+
+fn signed(v: u32) -> i32 { if v < 0x80000000 { v.to_i32() } else { (v.to_i64() - 0x100000000).to_i32() } }
+
+pub fn Window.focused(w: Window) -> bool needs { Win32 } { Win32.foreground() == w.handle }
+
+/// The width and height of the inside of the window; at least 1, even when minimised.
+pub fn Window.size(w: Window) -> (i32, i32) needs { Win32 } {
+    let r = Rect {}
+    let _ = Win32.client_rect(w.handle, mut r)
+    (std.num.max(1, r.right), std.num.max(1, r.bottom))
+}
+
+/// True while a key is down, and once for a tap that came and went since the last call.
+pub fn key_down(key: i32) -> bool needs { Win32 } {
+    let state = Win32.key_state(key)
+    state < 0 || state & 1 != 0
+}
+
+/// Hides the pointer and holds it in the middle of the window, or lets it go.
+pub fn Window.grab(w: Window, hold: bool) needs { Win32 } {
+    let _ = Win32.show_cursor(if hold { 0 } else { 1 })
+    if hold {
+        let size = w.size()
+        let mid = Point { x: size.0 / 2, y: size.1 / 2 }
+        let _ = Win32.client_to_screen(w.handle, mut mid)
+        let _ = Win32.set_cursor_pos(mid.x, mid.y)
+        let _ = Win32.clip_cursor(.Some([mid.x, mid.y, mid.x + 1, mid.y + 1]))
+    } else {
+        let _ = Win32.clip_cursor(.None)
+    }
+}
+
+/// Where the pointer is inside the window.
+pub fn Window.pointer(w: Window) -> Point needs { Win32 } {
+    let p = Point {}
+    let _ = Win32.cursor_pos(mut p)
+    let _ = Win32.screen_to_client(w.handle, mut p)
+    p
+}

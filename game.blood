@@ -1,0 +1,807 @@
+/// The rules: moving, shooting, foes and pickups. No drawing and no Windows calls, so tests can play.
+namespace dungeon3d
+
+pub const LAST_LEVEL: u64 = 5
+
+@derive(Copy, Eq)
+pub enum Status { Playing, Dead, Won }
+
+@derive(Copy, Eq)
+pub enum Sound { Pistol, Shotgun, Rifle, Empty, Reload, Loaded, Step, Stomp, Hurt, Pain, Growl, Kill, Fire, Pickup, Boom, Portal, Roar, Thud, Hit }
+
+/// A sound and where it came from.
+@derive(Copy)
+pub struct Noise { sound: Sound, x: f32, y: f32 }
+
+// Things that lie or stand in the level. The numbers match the shapes in shader_scene.blood.
+pub const GONE: u64 = 0
+pub const MEDKIT: u64 = 10
+pub const SHELLS: u64 = 11
+pub const RUNE: u64 = 12
+pub const PORTAL: u64 = 13
+pub const BARREL: u64 = 14
+pub const TORCH: u64 = 15
+pub const ROUNDS: u64 = 16
+pub const FIREBALL: u64 = 17
+pub const BLAST: u64 = 18
+
+/// What the player is pressing. Turns are in radians.
+@derive(Copy)
+pub struct Input {
+    ahead: f32 = 0.0
+    side: f32 = 0.0
+    turn: f32 = 0.0
+    tilt: f32 = 0.0
+    fire: bool = false
+    aim: bool = false
+    run: bool = false
+    crouch: bool = false
+    reload: bool = false
+    bash: bool = false
+    /// Switches the flashlight.
+    lamp: bool = false
+    weapon: u64 = 9
+}
+
+@derive(Copy)
+pub struct Foe {
+    kind: u64
+    x: f32
+    y: f32
+    hp: f32
+    face: f32 = 0.0
+    awake: bool = false
+    cool: f32 = 1.0
+    windup: f32 = 0.0
+    flash: f32 = 0.0
+    walk: f32 = 0.0
+    growl: f32 = 3.0
+    dead: bool = false
+    /// Goes from 0 to 1 as the body falls.
+    fall: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Shot { x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, damage: f32, life: f32 = 6.0 }
+
+@derive(Copy)
+pub struct Thing { kind: u64, x: f32, y: f32, hp: f32 = 1.0 }
+
+@derive(Copy, Eq)
+pub enum Matter { Gore, Spark, Dust, Smoke }
+
+@derive(Copy)
+pub struct Bit { x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, life: f32, whole: f32, size: f32, matter: Matter }
+
+@derive(Copy)
+pub struct Blast { x: f32, y: f32, z: f32, age: f32 = 0.0 }
+
+/// A mark on the stone: blood when `r` is above zero, a bullet hole or burn when below.
+@derive(Copy)
+pub struct Mark { x: f32, y: f32, z: f32, r: f32 }
+
+/// How one weapon behaves.
+@derive(Copy)
+pub struct Gun { size: u64, wait: f32, load: f32, damage: f32, pellets: u64, spread: f32, jump: f32 }
+
+pub fn gun(id: u64) -> Gun {
+    match id {
+        0 => Gun { size: 15, wait: 0.2, load: 1.3, damage: 17.0, pellets: 1, spread: 0.016, jump: 0.018 },
+        1 => Gun { size: 6, wait: 0.85, load: 2.1, damage: 11.0, pellets: 9, spread: 0.06, jump: 0.06 },
+        _ => Gun { size: 30, wait: 0.095, load: 1.9, damage: 13.0, pellets: 1, spread: 0.03, jump: 0.011 },
+    }
+}
+
+pub fn gun_name(id: u64) -> str { match id { 0 => "PISTOL", 1 => "SHOTGUN", _ => "RIFLE" } }
+
+pub struct Game {
+    rng: std.rand.Rng
+    level: Level
+    seen: Vec<bool>
+    flow: Vec<i64>
+    flow_cell: i64 = -1
+    foes: Vec<Foe>
+    shots: Vec<Shot>
+    things: Vec<Thing>
+    bits: Vec<Bit>
+    blasts: Vec<Blast>
+    marks: Vec<Mark>
+    sounds: Vec<Noise>
+    x: f32 = 0.0
+    y: f32 = 0.0
+    vx: f32 = 0.0
+    vy: f32 = 0.0
+    angle: f32 = 0.0
+    pitch: f32 = 0.0
+    eye: f32 = 0.82
+    roll: f32 = 0.0
+    hp: f32 = 100.0
+    /// Rounds in each weapon, and spare ones carried. Pistol spares never run out.
+    mag: [u64; 3] = [15, 6, 30]
+    spare: [u64; 3] = [999, 6, 30]
+    weapon: u64 = 0
+    cool: f32 = 0.0
+    /// Seconds until the reload ends; 0 when not reloading.
+    loading: f32 = 0.0
+    swap: f32 = 0.0
+    aim: f32 = 0.0
+    bash: f32 = 0.0
+    kick: f32 = 0.0
+    muzzle: f32 = 0.0
+    recoil: f32 = 0.0
+    bloom: f32 = 0.0
+    hurt: f32 = 0.0
+    /// The direction the last blow came from.
+    hurt_from: f32 = 0.0
+    hit: f32 = 0.0
+    hit_head: bool = false
+    shake: f32 = 0.0
+    bob: f32 = 0.0
+    stride: f32 = 0.0
+    lamp: bool = true
+    has_rune: bool = false
+    portal: Spot = Spot { x: 0.0, y: 0.0 }
+    depth: u64 = 1
+    difficulty: u64
+    kills: u64 = 0
+    heads: u64 = 0
+    time: f32 = 0.0
+    note: str = ""
+    note_time: f32 = 0.0
+    status: Status = .Playing
+}
+
+pub fn foe_hp(kind: u64) -> f32 { match kind { 0 => 34.0, 1 => 46.0, 2 => 140.0, _ => 900.0 } }
+pub fn foe_speed(kind: u64) -> f32 { match kind { 0 => 2.5, 1 => 1.6, 2 => 1.3, _ => 1.5 } }
+pub fn foe_claw(kind: u64) -> f32 { match kind { 0 => 9.0, 1 => 10.0, 2 => 26.0, _ => 32.0 } }
+pub fn foe_radius(kind: u64) -> f32 { match kind { 0 => 0.23, 1 => 0.25, 2 => 0.36, _ => 0.44 } }
+/// How large the body is drawn; a body of size 1 is 1.08 tall.
+pub fn foe_size(kind: u64) -> f32 { match kind { 0 => 0.88, 1 => 0.94, 2 => 1.08, _ => 1.36 } }
+
+/// Scales the damage foes do: Normal, Hard, Nightmare.
+fn Game.fury(g: Game) -> f32 { match g.difficulty { 0 => 0.45, 1 => 0.75, _ => 1.2 } }
+
+pub fn new_game(seed: u64, difficulty: u64) -> Game {
+    let rng = std.rand.seeded(seed)
+    let level = make_level(mut rng)
+    let g = Game {
+        rng, level, difficulty,
+        seen: [], flow: [], foes: [], shots: [], things: [], bits: [], blasts: [], marks: [], sounds: [],
+    }
+    g.populate()
+    g
+}
+
+pub fn Game.say(mut g: Game, note: str) {
+    g.note = note.clone()
+    g.note_time = 3.5
+}
+
+fn Game.noise(mut g: Game, sound: Sound, x: f32, y: f32) { g.sounds.push(Noise { sound, x, y }) }
+
+fn Game.spot_in(mut g: Game, r: Room) -> Spot {
+    Spot {
+        x: r.x.to_f32() + 0.5 + g.rng.range_f32(0.0, (r.w - 1).to_f32()),
+        y: r.y.to_f32() + 0.5 + g.rng.range_f32(0.0, (r.h - 1).to_f32()),
+    }
+}
+
+/// Fills the current level with foes, supplies, the rune and the portal.
+pub fn Game.populate(mut g: Game) {
+    let cells = (N * N).to_u64()
+    g.seen = Vec.filled(cells, false)
+    g.flow = Vec.filled(cells, -1)
+    g.flow_cell = -1
+    g.foes = []
+    g.shots = []
+    g.things = []
+    g.bits = []
+    g.blasts = []
+    g.marks = []
+    g.has_rune = false
+
+    let count = g.level.rooms.len()
+    let start = g.level.rooms[0].center()
+    let end = g.level.rooms[count - 1].center()
+    g.x = start.x
+    g.y = start.y
+    g.vx = 0.0
+    g.vy = 0.0
+    g.pitch = 0.0
+    g.portal = end
+    let next = g.level.rooms[1].center()
+    g.angle = std.f32.atan2(next.y - start.y, next.x - start.x)
+
+    for i in 1..count {
+        let room = g.level.rooms[i]
+        let boss_room = g.depth == LAST_LEVEL && i == count - 1
+        let pack = 2 + g.rng.below(2) + g.depth / 2 + g.difficulty / 2
+        for _ in 0..pack {
+            let at = g.spot_in(room)
+            let roll = g.rng.below(10) + g.depth
+            let kind: u64 = if roll < 6 { 0 } else if roll < 12 { 1 } else { 2 }
+            let face = g.rng.range_f32(-3.1, 3.1)
+            let growl = g.rng.range_f32(1.0, 9.0)
+            // Nobody waits within sight of the entrance.
+            if dist2(at.x, at.y, g.x, g.y) < 100.0 && sees(g.level.walls, g.x, g.y, at.x, at.y) { continue }
+            g.foes.push(Foe { kind, x: at.x, y: at.y, hp: foe_hp(kind), face, growl })
+        }
+        if boss_room { g.foes.push(Foe { kind: 3, x: end.x, y: end.y, hp: foe_hp(3) }) }
+        for _ in 0..2 {
+            let at = g.spot_in(room)
+            let roll = g.rng.below(10)
+            let kind = if roll < 2 { SHELLS } else if roll < 4 { ROUNDS } else if roll < 7 { MEDKIT } else { BARREL }
+            g.things.push(Thing { kind, x: at.x, y: at.y, hp: 20.0 })
+        }
+    }
+    // However the dice fall, every level has two medkits and ammunition for both big guns.
+    for kind in [MEDKIT, MEDKIT, SHELLS, SHELLS, ROUNDS, ROUNDS] {
+        let at = g.spot_in(g.level.rooms[1 + g.rng.below(count - 1)])
+        g.things.push(Thing { kind, x: at.x, y: at.y })
+    }
+    if g.depth < LAST_LEVEL {
+        // The rune lies off the direct route, in the middle of the level.
+        let at = g.level.rooms[1 + g.rng.below(count - 2)].center()
+        g.things.push(Thing { kind: RUNE, x: at.x, y: at.y })
+        g.say("Find the rune")
+    } else {
+        g.say("The Blood Lord waits")
+    }
+}
+
+fn open_at(walls: [u8], x: f32, y: f32, r: f32) -> bool {
+    wall_at(walls, cell_of(x - r), cell_of(y - r)) == 0
+        && wall_at(walls, cell_of(x + r), cell_of(y - r)) == 0
+        && wall_at(walls, cell_of(x - r), cell_of(y + r)) == 0
+        && wall_at(walls, cell_of(x + r), cell_of(y + r)) == 0
+}
+
+/// Moves by a step, sliding along whichever walls are in the way.
+fn slide(walls: [u8], mut x: f32, mut y: f32, dx: f32, dy: f32, r: f32) {
+    if open_at(walls, x + dx, y, r) { x += dx }
+    if open_at(walls, x, y + dy, r) { y += dy }
+}
+
+fn dist2(ax: f32, ay: f32, bx: f32, by: f32) -> f32 { (ax - bx) * (ax - bx) + (ay - by) * (ay - by) }
+
+pub fn wrap(a: f32) -> f32 { std.f32.rem_euclid(a + 3.14159265, 6.2831853) - 3.14159265 }
+
+/// Moves `v` towards `goal` by at most `step`.
+fn toward(v: f32, goal: f32, step: f32) -> f32 { v + std.f32.clamp(goal - v, -step, step) }
+
+/// Counts steps from one cell to every open cell; -1 means it cannot be reached.
+pub fn flood(walls: [u8], x: i64, y: i64, mut out: Vec<i64>) {
+    for i in 0..out.len() { out[i] = -1 }
+    if wall_at(walls, x, y) != 0 { return }
+    let queue: Vec<i64> = [y * N + x]
+    out[(y * N + x).to_u64()] = 0
+    let head: u64 = 0
+    while head < queue.len() {
+        let at = queue[head]
+        head += 1
+        for step in [1i64, -1, N, -N] {
+            let to = at + step
+            if wall_at(walls, to % N, to / N) == 0 && out[to.to_u64()] < 0 {
+                out[to.to_u64()] = out[at.to_u64()] + 1
+                queue.push(to)
+            }
+        }
+    }
+}
+
+/// The neighbouring cell centre that is closest to the flood's start.
+pub fn downhill(flow: [i64], x: f32, y: f32) -> Spot {
+    let cx = cell_of(x)
+    let cy = cell_of(y)
+    let at = cy * N + cx
+    let best = flow[at.to_u64()]
+    let to = at
+    for step in [1i64, -1, N, -N] {
+        let near = flow[(at + step).to_u64()]
+        if near >= 0 && near < best {
+            best = near
+            to = at + step
+        }
+    }
+    Spot { x: (to % N).to_f32() + 0.5, y: (to / N).to_f32() + 0.5 }
+}
+
+fn Game.splash(mut g: Game, at: (f32, f32, f32), count: u64, matter: Matter, force: f32) {
+    if g.bits.len() > 700 { return }
+    for _ in 0..count {
+        let a = g.rng.range_f32(0.0, 6.283)
+        let v = g.rng.range_f32(0.1, 1.0) * force
+        let life: f32 = match matter { .Gore => 0.9, .Spark => 0.45, .Dust => 0.8, .Smoke => 2.2 }
+        let size: f32 = match matter { .Gore => 0.016, .Spark => 0.006, .Dust => 0.045, .Smoke => 0.2 }
+        let whole = life * g.rng.range_f32(0.5, 1.3)
+        let bit = Bit {
+            x: at.0, y: at.1, z: at.2,
+            dx: a.cos() * v,
+            dy: a.sin() * v,
+            dz: g.rng.range_f32(-0.3, 1.0) * force,
+            life: whole, whole,
+            size: size * g.rng.range_f32(0.5, 1.5),
+            matter,
+        }
+        g.bits.push(bit)
+    }
+}
+
+fn Game.mark(mut g: Game, m: Mark) {
+    if g.marks.len() >= 90 { g.marks = g.marks[1..].to_vec() }
+    g.marks.push(m)
+}
+
+/// Advances the world by `dt` seconds.
+pub fn Game.step(mut g: Game, in_: Input, dt: f32) {
+    g.sounds = []
+    if g.status != .Playing {
+        for f in mut g.foes { f.flash = std.f32.max(0.0, f.flash - dt) }
+        for f in mut g.foes { if f.dead { f.fall = std.f32.min(1.0, f.fall + dt * 1.7) } }
+        g.drift(dt)
+        return
+    }
+    g.time += dt
+    g.note_time = std.f32.max(0.0, g.note_time - dt)
+    g.kick = std.f32.max(0.0, g.kick - dt * (if g.weapon == 1 { 1.5f32 } else { 7.0 }))
+    g.muzzle = std.f32.max(0.0, g.muzzle - dt * 18.0)
+    g.hurt = std.f32.max(0.0, g.hurt - dt * 1.4)
+    g.hit = std.f32.max(0.0, g.hit - dt * 5.0)
+    g.shake = std.f32.max(0.0, g.shake - dt * 2.5)
+    g.bloom = std.f32.max(0.0, g.bloom - dt * 3.0)
+    g.cool = std.f32.max(0.0, g.cool - dt)
+    g.swap = std.f32.max(0.0, g.swap - dt * 3.2)
+    g.bash = std.f32.max(0.0, g.bash - dt * 2.4)
+    g.angle += in_.turn
+    // The gun climbs as it fires and settles most of the way back.
+    let back = g.recoil * std.f32.min(1.0, dt * 7.0)
+    g.recoil -= back
+    g.pitch = std.f32.clamp(g.pitch + in_.tilt - back * 0.75, -1.35, 1.35)
+
+    g.walk(in_, dt)
+    g.handle(in_, dt)
+    g.pick_up()
+    for i in 0..g.foes.len() { g.think(i, dt) }
+    g.fly_shots(dt)
+    g.drift(dt)
+    if g.status == .Playing { g.try_portal() }
+}
+
+/// Legs: speeding up and slowing down, crouching, and the sound of steps.
+fn Game.walk(mut g: Game, in_: Input, dt: f32) {
+    let c = g.angle.cos()
+    let s = g.angle.sin()
+    let mx = c * in_.ahead - s * in_.side
+    let my = s * in_.ahead + c * in_.side
+    // Diagonal running is no faster than running straight.
+    let len = std.f32.max(1.0, (mx * mx + my * my).sqrt())
+    let running = in_.run && !in_.aim && !in_.crouch && in_.ahead > 0.0
+    let speed: f32 = if in_.crouch { 1.5 } else if in_.aim { 1.7 } else if running { 4.3 } else { 2.9 }
+    let grip = std.f32.min(1.0, dt * 12.0)
+    g.vx += (mx / len * speed - g.vx) * grip
+    g.vy += (my / len * speed - g.vy) * grip
+    let ox = g.x
+    let oy = g.y
+    slide(g.level.walls, mut g.x, mut g.y, g.vx * dt, g.vy * dt, 0.22)
+    let gone = dist2(ox, oy, g.x, g.y).sqrt()
+    g.bob += gone * 4.4
+    g.stride += gone
+    if g.stride > (if running { 1.05f32 } else { 0.8 }) {
+        g.stride = 0.0
+        if !in_.crouch { g.noise(.Step, g.x, g.y) }
+    }
+    g.eye = toward(g.eye, if in_.crouch { 0.48 } else { 0.82 }, dt * 2.2)
+    g.roll = toward(g.roll, in_.side * 0.012, dt * 0.09)
+    let cell = cell_of(g.y) * N + cell_of(g.x)
+    if cell != g.flow_cell {
+        g.flow_cell = cell
+        flood(g.level.walls, cell_of(g.x), cell_of(g.y), mut g.flow)
+        // Remember what has been looked at, for the map.
+        for y in (cell_of(g.y) - 4)..(cell_of(g.y) + 5) {
+            for x in (cell_of(g.x) - 4)..(cell_of(g.x) + 5) {
+                if x < 0 || y < 0 || x >= N || y >= N { continue }
+                if wall_at(g.level.walls, x, y) == 0 && sees(g.level.walls, g.x, g.y, x.to_f32() + 0.5, y.to_f32() + 0.5) { g.seen[(y * N + x).to_u64()] = true }
+            }
+        }
+    }
+}
+
+/// Hands: aiming, changing weapon, reloading, firing and hitting.
+fn Game.handle(mut g: Game, in_: Input, dt: f32) {
+    let busy = g.loading > 0.0 || g.swap > 0.3 || g.bash > 0.3 || in_.run && in_.ahead > 0.0 && !in_.aim
+    g.aim = toward(g.aim, if in_.aim && !busy { 1.0 } else { 0.0 }, dt * 6.0)
+    if in_.weapon < 3 && in_.weapon != g.weapon {
+        g.weapon = in_.weapon
+        g.loading = 0.0
+        g.swap = 1.0
+        g.kick = 0.0
+        g.cool = 0.0
+        g.noise(.Empty, g.x, g.y)
+    }
+    if in_.lamp {
+        g.lamp = !g.lamp
+        g.noise(.Empty, g.x, g.y)
+    }
+    let w = g.weapon
+    if g.loading > 0.0 {
+        g.loading -= dt
+        if g.loading <= 0.0 {
+            g.loading = 0.0
+            let need = std.num.min(gun(w).size - g.mag[w], g.spare[w])
+            g.mag[w] += need
+            if w != 0 { g.spare[w] -= need }
+            g.noise(.Loaded, g.x, g.y)
+        }
+    }
+    if in_.reload { g.start_reload() }
+    if in_.bash && g.bash <= 0.0 && g.loading <= 0.0 { g.strike() }
+    if in_.fire && g.cool <= 0.0 && g.swap < 0.35 && g.loading <= 0.0 && g.bash < 0.4 { g.fire() }
+}
+
+fn Game.start_reload(mut g: Game) {
+    let w = g.weapon
+    if g.loading > 0.0 || g.mag[w] >= gun(w).size || g.spare[w] == 0 { return }
+    g.loading = gun(w).load
+    g.noise(.Reload, g.x, g.y)
+}
+
+/// A blow with the butt of the gun: shoves foes back and breaks their attack.
+fn Game.strike(mut g: Game) {
+    g.bash = 1.0
+    g.noise(.Thud, g.x, g.y)
+    for i in 0..g.foes.len() {
+        let f = g.foes[i]
+        if f.dead || dist2(f.x, f.y, g.x, g.y).sqrt() > 0.75 + foe_radius(f.kind) { continue }
+        let way = std.f32.atan2(f.y - g.y, f.x - g.x)
+        if wrap(way - g.angle).abs() > 0.8 { continue }
+        g.foes[i].windup = 0.0
+        g.foes[i].cool = 0.8
+        if f.kind < 3 { slide(g.level.walls, mut g.foes[i].x, mut g.foes[i].y, way.cos() * 0.4, way.sin() * 0.4, 0.24) }
+        g.splash((f.x, f.y, 0.7), 6, .Gore, 1.0)
+        g.hurt_foe(i, 28.0)
+    }
+}
+
+/// Moves dust, sparks and blood, and ages explosions.
+fn Game.drift(mut g: Game, dt: f32) {
+    for b in mut g.bits {
+        b.life -= dt
+        b.x += b.dx * dt
+        b.y += b.dy * dt
+        b.z += b.dz * dt
+        match b.matter {
+            .Gore | .Spark => { b.dz -= 5.5 * dt }
+            .Dust | .Smoke => {
+                let slow = 1.0 - std.f32.min(1.0, dt * 3.5)
+                b.dx *= slow
+                b.dy *= slow
+                b.dz = b.dz * slow + dt * 0.25
+                b.size += dt * (if b.matter == .Smoke { 0.16f32 } else { 0.07 })
+            }
+        }
+        if b.z < 0.01 {
+            b.z = 0.01
+            b.dx *= 0.4
+            b.dy *= 0.4
+            b.dz = b.dz.abs() * 0.3
+        }
+    }
+    g.bits.retain { b => b.life > 0.0 }
+    for b in mut g.blasts { b.age += dt }
+    g.blasts.retain { b => b.age < 1.26 }
+}
+
+fn Game.fire(mut g: Game) {
+    let w = g.weapon
+    let k = gun(w)
+    if g.mag[w] == 0 {
+        g.cool = 0.3
+        g.noise(.Empty, g.x, g.y)
+        if g.spare[w] > 0 { g.start_reload() } else { g.say("No ammunition") }
+        return
+    }
+    g.mag[w] -= 1
+    g.cool = k.wait
+    g.kick = 1.0
+    g.muzzle = 1.0
+    g.shake = std.f32.max(g.shake, if w == 1 { 0.45 } else { 0.12 })
+    g.noise(match w { 0 => .Pistol, 1 => .Shotgun, _ => .Rifle }, g.x, g.y)
+    // Moving and rapid fire spread the shots; aiming down the sights tightens them.
+    let pace = (g.vx * g.vx + g.vy * g.vy).sqrt()
+    let wide = k.spread * (1.0 - g.aim * (if w == 1 { 0.35f32 } else { 0.85 })) * (1.0 + pace * 0.15 + g.bloom)
+    for _ in 0..k.pellets {
+        let a = g.rng.range_f32(0.0, 6.283)
+        let r = g.rng.range_f32(0.0, 1.0) * wide
+        g.bullet(g.angle + a.cos() * r, g.pitch + a.sin() * r, k.damage)
+    }
+    g.bloom = std.f32.min(1.6, g.bloom + 0.35)
+    let jump = k.jump * (1.0 - g.aim * 0.3)
+    g.pitch = std.f32.min(1.35, g.pitch + jump)
+    g.recoil += jump
+    g.angle += g.rng.range_f32(-0.35, 0.35) * jump
+    // Gunfire wakes foes that can be reached within a few steps.
+    for i in 0..g.foes.len() {
+        let at = cell_of(g.foes[i].y) * N + cell_of(g.foes[i].x)
+        let steps = g.flow[at.to_u64()]
+        if steps >= 0 && steps < 11 { g.foes[i].awake = true }
+    }
+}
+
+/// A bullet hits the first foe, barrel, wall, floor or ceiling along its line at once.
+fn Game.bullet(mut g: Game, angle: f32, pitch: f32, damage: f32) {
+    let dx = angle.cos()
+    let dy = angle.sin()
+    let rise = pitch.sin() / std.f32.max(0.05, pitch.cos())
+    let wall = std.f32.max(0.0, cast(g.level.walls, g.x, g.y, dx, dy).dist - 0.03)
+    let flat = if rise < -0.001 { -g.eye / rise } else if rise > 0.001 { (1.62 - g.eye) / rise } else { 99.0 }
+    let best = std.f32.min(wall, flat)
+    let on_wall = wall < flat
+    let foe: Option<u64> = .None
+    let barrel: Option<u64> = .None
+    let head = false
+    for i in 0..g.foes.len() {
+        let f = g.foes[i]
+        if f.dead { continue }
+        let along = (f.x - g.x) * dx + (f.y - g.y) * dy
+        let off = ((f.x - g.x) * dy - (f.y - g.y) * dx).abs()
+        let z = g.eye + rise * along
+        let tall = 1.1 * foe_size(f.kind)
+        if along > 0.0 && along < best && off < foe_radius(f.kind) && z > 0.0 && z < tall {
+            best = along
+            foe = .Some(i)
+            head = z > tall * 0.8 && off < 0.12 * foe_size(f.kind)
+        }
+    }
+    for i in 0..g.things.len() {
+        let t = g.things[i]
+        if t.kind != BARREL { continue }
+        let along = (t.x - g.x) * dx + (t.y - g.y) * dy
+        let off = ((t.x - g.x) * dy - (t.y - g.y) * dx).abs()
+        let z = g.eye + rise * along
+        if along > 0.0 && along < best && off < 0.2 && z < 0.54 {
+            best = along
+            foe = .None
+            barrel = .Some(i)
+        }
+    }
+    let near = std.f32.max(0.0, best - (if foe.is_some() { 0.12f32 } else { 0.02 }))
+    let at = (g.x + dx * near, g.y + dy * near, std.f32.max(0.01, g.eye + rise * near))
+    if foe is .Some(i) {
+        g.splash(at, if head { 9 } else { 5 }, .Gore, 1.1)
+        g.hit = 1.0
+        g.hit_head = head
+        if !g.foes[i].dead && head && g.foes[i].hp <= damage * 2.2 { g.heads += 1 }
+        g.hurt_foe(i, if head { damage * 2.2 } else { damage })
+        // Blood lands on a wall close behind.
+        if wall - best < 1.6 && g.rng.below(2) == 0 { g.mark(Mark { x: g.x + dx * wall, y: g.y + dy * wall, z: std.f32.max(0.1, g.eye + rise * wall - 0.1), r: g.rng.range_f32(0.1, 0.24) }) }
+    } else if barrel is .Some(i) {
+        g.splash(at, 6, .Spark, 1.6)
+        g.things[i].hp -= damage
+        if g.things[i].hp <= 0.0 { g.explode(i) }
+    } else {
+        g.splash(at, 3, .Spark, 1.8)
+        g.splash(at, 3, .Dust, 0.4)
+        if on_wall || rise < 0.0 { g.mark(Mark { x: at.0 + dx * 0.02, y: at.1 + dy * 0.02, z: at.2, r: -0.026 }) }
+    }
+}
+
+fn Game.hurt_foe(mut g: Game, i: u64, damage: f32) {
+    if g.foes[i].dead { return }
+    g.foes[i].hp -= damage
+    g.foes[i].flash = 0.12
+    g.foes[i].awake = true
+    let f = g.foes[i]
+    if f.hp > 0.0 {
+        if f.growl > 0.4 {
+            g.foes[i].growl = 0.4
+            g.noise(.Pain, f.x, f.y)
+        }
+        return
+    }
+    g.foes[i].dead = true
+    g.kills += 1
+    g.noise(.Kill, f.x, f.y)
+    let mid = 0.6 * foe_size(f.kind)
+    g.splash((f.x, f.y, mid), 26, .Gore, 1.7)
+    g.mark(Mark { x: f.x - f.face.cos() * 0.4, y: f.y - f.face.sin() * 0.4, z: 0.0, r: 0.34 * foe_size(f.kind) })
+    if f.kind == 3 {
+        g.status = .Won
+        return
+    }
+    let roll = g.rng.below(10)
+    if roll < 2 {
+        g.things.push(Thing { kind: SHELLS, x: f.x, y: f.y })
+    } else if roll < 4 {
+        g.things.push(Thing { kind: ROUNDS, x: f.x, y: f.y })
+    } else if roll == 4 {
+        g.things.push(Thing { kind: MEDKIT, x: f.x, y: f.y })
+    }
+}
+
+fn Game.explode(mut g: Game, i: u64) {
+    let at = g.things[i]
+    // Taken out of play first, so two barrels cannot set each other off forever.
+    g.things[i].kind = GONE
+    g.blasts.push(Blast { x: at.x, y: at.y, z: 0.4 })
+    g.noise(.Boom, at.x, at.y)
+    g.mark(Mark { x: at.x, y: at.y, z: 0.0, r: -0.75 })
+    g.shake = 1.0
+    g.splash((at.x, at.y, 0.4), 40, .Spark, 4.2)
+    g.splash((at.x, at.y, 0.5), 10, .Smoke, 1.2)
+    for j in 0..g.foes.len() {
+        let d2 = dist2(g.foes[j].x, g.foes[j].y, at.x, at.y)
+        if d2 < 6.0 && sees(g.level.walls, at.x, at.y, g.foes[j].x, g.foes[j].y) { g.hurt_foe(j, 120.0 * (1.0 - d2 / 8.0)) }
+    }
+    let near = dist2(g.x, g.y, at.x, at.y)
+    if near < 5.0 && sees(g.level.walls, at.x, at.y, g.x, g.y) { g.hurt_player(45.0 * (1.0 - near / 6.0), at.x, at.y) }
+    for j in 0..g.things.len() {
+        if g.things[j].kind == BARREL && dist2(g.things[j].x, g.things[j].y, at.x, at.y) < 4.0 { g.explode(j) }
+    }
+}
+
+fn Game.hurt_player(mut g: Game, damage: f32, x: f32, y: f32) {
+    if g.status != .Playing { return }
+    g.hp -= damage
+    g.hurt = std.f32.min(1.0, g.hurt + 0.25 + damage / 40.0)
+    g.hurt_from = std.f32.atan2(y - g.y, x - g.x)
+    g.shake = std.f32.max(g.shake, 0.4)
+    g.noise(.Hurt, g.x, g.y)
+    if g.hp <= 0.0 {
+        g.hp = 0.0
+        g.status = .Dead
+    }
+}
+
+fn Game.pick_up(mut g: Game) {
+    for i in 0..g.things.len() {
+        let t = g.things[i]
+        if dist2(t.x, t.y, g.x, g.y) > 0.36 { continue }
+        if t.kind == MEDKIT && g.hp < 100.0 {
+            g.hp = std.f32.min(100.0, g.hp + 25.0)
+            g.say("Medkit  +25 health")
+        } else if t.kind == SHELLS && g.spare[1] < 36 {
+            g.spare[1] = std.num.min(36, g.spare[1] + 6)
+            g.say("Shotgun shells  +6")
+        } else if t.kind == ROUNDS && g.spare[2] < 180 {
+            g.spare[2] = std.num.min(180, g.spare[2] + 30)
+            g.say("Rifle rounds  +30")
+        } else if t.kind == RUNE {
+            g.has_rune = true
+            g.say("The portal is open")
+        } else {
+            continue
+        }
+        g.noise(.Pickup, g.x, g.y)
+        g.things[i].kind = GONE
+    }
+    g.things.retain { t => t.kind != GONE }
+}
+
+fn Game.try_portal(mut g: Game) {
+    if g.depth == LAST_LEVEL || dist2(g.x, g.y, g.portal.x, g.portal.y) > 0.36 { return }
+    if !g.has_rune {
+        if g.note_time <= 0.0 { g.say("Sealed. Find the rune first") }
+        return
+    }
+    g.depth += 1
+    g.hp = std.f32.min(100.0, g.hp + 25.0)
+    g.level = make_level(mut g.rng)
+    g.populate()
+    g.noise(.Portal, g.x, g.y)
+}
+
+fn Game.think(mut g: Game, i: u64, dt: f32) {
+    g.foes[i].flash = std.f32.max(0.0, g.foes[i].flash - dt)
+    if g.foes[i].dead {
+        g.foes[i].fall = std.f32.min(1.0, g.foes[i].fall + dt * 1.7)
+        return
+    }
+    if g.status != .Playing { return }
+    g.foes[i].cool = std.f32.max(0.0, g.foes[i].cool - dt)
+    g.foes[i].growl -= dt
+    let f = g.foes[i]
+    let gap = dist2(f.x, f.y, g.x, g.y).sqrt()
+    if f.growl <= 0.0 {
+        g.foes[i].growl = g.rng.range_f32(4.0, 11.0)
+        if gap < 12.0 { g.noise(.Growl, f.x, f.y) }
+    }
+    let clear = gap < 14.0 && sees(g.level.walls, f.x, f.y, g.x, g.y)
+    if !f.awake {
+        // Crouching lets you get much closer unseen.
+        if clear && gap < (if g.eye < 0.6 { 4.0f32 } else { 9.0 }) {
+            g.foes[i].awake = true
+            g.noise(if f.kind >= 2 { .Roar } else { .Growl }, f.x, f.y)
+        }
+        return
+    }
+    let to_player = std.f32.atan2(g.y - f.y, g.x - f.x)
+    let reach = 0.55 + foe_radius(f.kind)
+    if f.windup > 0.0 {
+        g.foes[i].face = f.face + std.f32.clamp(wrap(to_player - f.face), -dt * 6.0, dt * 6.0)
+        // The blow lands at the end of the windup, so stepping back in time dodges it.
+        g.foes[i].windup = f.windup - dt
+        if g.foes[i].windup > 0.0 { return }
+        if gap < reach + 0.25 {
+            g.hurt_player(foe_claw(f.kind) * g.fury(), f.x, f.y)
+        } else if f.kind != 0 && clear {
+            g.throw_fire(f, gap)
+        }
+        g.foes[i].cool = match f.kind { 0 => 0.55, 1 => 1.5, 2 => 1.7, _ => 1.0 }
+        return
+    }
+    let throws = f.kind != 0 && clear && gap < 11.0
+    if f.cool <= 0.0 && (gap < reach || throws) {
+        g.foes[i].windup = foe_windup(f.kind)
+        return
+    }
+    if gap < reach * 0.9 {
+        g.foes[i].face = f.face + std.f32.clamp(wrap(to_player - f.face), -dt * 6.0, dt * 6.0)
+        return
+    }
+    let goal = if clear { Spot { x: g.x, y: g.y } } else { downhill(g.flow, f.x, f.y) }
+    let dx = goal.x - f.x
+    let dy = goal.y - f.y
+    let d = std.f32.max(0.001, (dx * dx + dy * dy).sqrt())
+    let vx = dx / d
+    let vy = dy / d
+    // Foes shoulder each other apart instead of standing in one spot.
+    for j in 0..g.foes.len() {
+        if j == i || g.foes[j].dead { continue }
+        let ox = f.x - g.foes[j].x
+        let oy = f.y - g.foes[j].y
+        let o2 = ox * ox + oy * oy
+        if o2 < 0.4 && o2 > 0.0001 {
+            vx += ox / o2 * 0.18
+            vy += oy / o2 * 0.18
+        }
+    }
+    let norm = std.f32.max(1.0, (vx * vx + vy * vy).sqrt())
+    let pace = foe_speed(f.kind) * (if g.difficulty == 2 { 1.25 } else { 1.0 }) * dt / norm
+    slide(g.level.walls, mut g.foes[i].x, mut g.foes[i].y, vx * pace, vy * pace, 0.24)
+    g.foes[i].face = f.face + std.f32.clamp(wrap(std.f32.atan2(vy, vx) - f.face), -dt * 7.0, dt * 7.0)
+    let gone = dist2(f.x, f.y, g.foes[i].x, g.foes[i].y).sqrt()
+    let was = (f.walk / 3.14159).floor()
+    g.foes[i].walk += gone * 5.2 / foe_size(f.kind)
+    if f.kind >= 2 && (g.foes[i].walk / 3.14159).floor() != was { g.noise(.Stomp, f.x, f.y) }
+}
+
+pub fn foe_windup(kind: u64) -> f32 { if kind == 0 { 0.26 } else { 0.42 } }
+
+fn Game.throw_fire(mut g: Game, f: Foe, gap: f32) {
+    let speed: f32 = 4.6 + g.difficulty.to_f32() * 1.0
+    let aim = std.f32.atan2(g.y - f.y, g.x - f.x)
+    let fan: i64 = if f.kind == 3 { 2 } else if f.kind == 2 { 1 } else { 0 }
+    let damage: f32 = if f.kind == 1 { 11.0 } else { 14.0 }
+    let z = 0.8 * foe_size(f.kind)
+    let dz = (g.eye - 0.2 - z) / std.f32.max(0.4, gap) * speed
+    for k in -fan..(fan + 1) {
+        let a = aim + k.to_f32() * 0.2
+        g.shots.push(Shot { x: f.x + a.cos() * 0.3, y: f.y + a.sin() * 0.3, z, dx: a.cos() * speed, dy: a.sin() * speed, dz, damage })
+    }
+    g.noise(.Fire, f.x, f.y)
+}
+
+fn Game.fly_shots(mut g: Game, dt: f32) {
+    for i in 0..g.shots.len() {
+        let s = g.shots[i]
+        let x = s.x + s.dx * dt
+        let y = s.y + s.dy * dt
+        g.shots[i].x = x
+        g.shots[i].y = y
+        g.shots[i].z = std.f32.clamp(s.z + s.dz * dt, 0.15, 1.2)
+        g.shots[i].life = s.life - dt
+        if g.rng.below(4) == 0 { g.splash((x, y, s.z), 1, .Spark, 0.5) }
+        if wall_at(g.level.walls, cell_of(x), cell_of(y)) != 0 {
+            g.shots[i].life = 0.0
+            g.splash((s.x, s.y, s.z), 12, .Spark, 1.8)
+            g.splash((s.x, s.y, s.z), 3, .Dust, 0.5)
+            g.mark(Mark { x: s.x, y: s.y, z: s.z, r: -0.22 })
+            g.noise(.Hit, s.x, s.y)
+        } else if dist2(x, y, g.x, g.y) < 0.1 {
+            g.shots[i].life = 0.0
+            g.splash((s.x, s.y, s.z), 10, .Spark, 1.8)
+            g.hurt_player(s.damage * g.fury(), s.x - s.dx, s.y - s.dy)
+        }
+    }
+    g.shots.retain { s => s.life > 0.0 }
+}

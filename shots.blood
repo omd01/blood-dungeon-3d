@@ -1,0 +1,87 @@
+/// Saves pictures of the game without showing a window, to check how it looks.
+namespace dungeon3d
+
+/// Sets up something to look at. Names ending in a digit pick a foe or a gun.
+fn pose(name: str, seed: u64, steps: u64) -> Game {
+    let g = new_game(seed, 1)
+    for _ in 0..steps { g.step(g.autopilot(0.0166667), 0.0166667) }
+    let digit = std.bytes.of_str(name)[name.len() - 1] - 48
+    let far = 1.45f32
+    if name.starts_with("foe") || name.starts_with("item") {
+        // The first room, looking at something close in front.
+        g.foes = []
+        g.things = []
+        let x = g.x + g.angle.cos() * far
+        let y = g.y + g.angle.sin() * far
+        if name.starts_with("foe") {
+            for k in 0u64..2 {
+                let side = k.to_f32() * 0.75 - 0.375
+                let fx = x - g.angle.sin() * side
+                let fy = y + g.angle.cos() * side
+                g.foes.push(Foe { kind: digit.to_u64(), x: fx, y: fy, hp: 50.0, face: g.angle + 3.14159 + side, awake: true, windup: if k == 1 { 0.05 } else { 0.0 }, walk: 0.9 })
+            }
+            g.pitch = -0.12
+        } else {
+            for k in 0u64..5 {
+                let side = k.to_f32() * 0.42 - 0.84
+                g.things.push(Thing { kind: [MEDKIT, SHELLS, RUNE, BARREL, ROUNDS][k], x: x - g.angle.sin() * side, y: y + g.angle.cos() * side })
+            }
+            g.pitch = -0.35
+        }
+    }
+    if name.starts_with("gun") || name.starts_with("ads") {
+        g.weapon = digit.to_u64()
+        g.kick = 0.0
+        g.muzzle = 0.0
+        g.swap = 0.0
+        g.loading = 0.0
+        g.aim = if name.starts_with("ads") { 1.0 } else { 0.0 }
+    }
+    if name == "flash" { g.muzzle = 0.9 }
+    if name == "boom" { g.blasts.push(Blast { x: g.x + g.angle.cos() * 3.0, y: g.y + g.angle.sin() * 3.0, z: 0.4, age: 0.16 }) }
+    if name == "portal" {
+        g.portal = Spot { x: g.x + g.angle.cos() * 1.8, y: g.y + g.angle.sin() * 1.8 }
+        g.has_rune = true
+    }
+    g
+}
+
+/// `--shot FILE SEED STEPS NAME`: the bot plays STEPS steps, then the frame is saved as a BMP picture.
+pub fn shoot(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Win32, GlCore, GlCall, Gdi, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.Overflow, GlError } {
+    let .Some(w) = Window.open(1920, 1080, false) else { return }
+    let begun = std.sys.Clock.now()
+    let v = new_gfx(w, 1920, 1080)?
+    std.sys.Stdio.eprintln("${GlCore.string(0x1F01).to_str() ?? "?"}: ready in ${(std.sys.Clock.now() - begun) / 1_000_000}ms")
+    let out = v.api.target(1920, 1080, 0x8058, false)
+    for name in args[4].split(",") {
+        let g = pose(name, std.num.parse_u64(args[2])?, std.num.parse_u64(args[3])?)
+        let look = Look {}
+        let mood = Mood { hide_gun: name.starts_with("foe") || name.starts_with("item") }
+        GlCore.finish()
+        for scale in [0.5f32, 0.7, 1.0] {
+            v.resize(1920, 1080, scale)
+            v.scene(g, look, mood, 5.0, 1.0)
+            GlCore.finish()
+            let start = std.sys.Clock.now()
+            for n in 0u64..14 {
+                v.scene(g, look, mood, 5.0 + n.to_f32() * 0.004, 1.0)
+                if n == 13 { v.hud(g, 1.0) }
+                v.finish(g, look, mood, 5.0, out)
+            }
+            GlCore.finish()
+            std.sys.Stdio.eprintln("$name at $scale: ${(std.sys.Clock.now() - start) / 14_000}us, error ${GlCore.error()}")
+        }
+        let px: Vec<u32> = Vec.filled(1920 * 1080, 0)
+        GlCall.two(v.api.objects.bind_frame, FRAMEBUFFER, out.frame)
+        GlCore.read(0, 0, 1920, 1080, 0x80E1, 0x1401, mut px)
+        let size: u32 = 1920 * 1080 * 4
+        let file = std.bytes.Bytes.with_capacity(54 + size.to_u64())
+        file.push_str("BM")
+        for n in [54 + size, 0u32, 54, 40, 1920, 1080] { file.push_u32_le(n) }
+        file.push_u16_le(1)
+        file.push_u16_le(32)
+        for _ in 0..6 { file.push_u32_le(0) }
+        for p in px { file.push_u32_le(p) }
+        std.sys.Fs.write("${args[1]}-$name.bmp", std.bytes.Bytes.into_vec(move file))?
+    }
+}

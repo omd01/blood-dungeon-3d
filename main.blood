@@ -1,0 +1,374 @@
+/// Blood Dungeon 3D: the window, the keys, the menus and the settings.
+namespace dungeon3d
+
+@derive(Copy, Eq)
+enum Screen { Title, Play, Paused, Settings, Over }
+
+const ESC: i32 = 0x1B
+const ENTER: i32 = 0x0D
+const UP: i32 = 0x26
+const DOWN: i32 = 0x28
+const LEFT: i32 = 0x25
+const RIGHT: i32 = 0x27
+const SHIFT: i32 = 0x10
+const CTRL: i32 = 0x11
+const F11: i32 = 0x7A
+const F3: i32 = 0x72
+
+/// Remembers which keys were down, to notice the moment one is pressed.
+struct Pad { was: Vec<bool>, now: Vec<bool> }
+
+fn Pad.read(mut p: Pad, focused: bool) needs { Win32 } {
+    for k in 0u64..256 {
+        p.was[k] = p.now[k]
+        // Always ask, so taps meant for another window are forgotten rather than saved up.
+        let down = key_down(k.to_i32())
+        p.now[k] = down && focused
+    }
+}
+
+fn Pad.hit(p: Pad, key: i32) -> bool { p.now[key.to_u64()] && !p.was[key.to_u64()] }
+fn Pad.held(p: Pad, key: i32) -> bool { p.now[key.to_u64()] }
+
+/// 1 for the first key, -1 for the second, 0 for both or neither.
+priv fn both(a: bool, b: bool) -> f32 { (if a { 1.0f32 } else { 0.0 }) - (if b { 1.0f32 } else { 0.0 }) }
+
+/// The settings, each a whole number so that the menu can step through them.
+@derive(Copy)
+struct Settings { mouse: i64 = 10, volume: i64 = 8, bright: i64 = 10, fov: i64 = 74, quality: i64 = 0, flip: i64 = 0, full: i64 = 1, level: i64 = 1 }
+
+fn Settings.look(s: Settings) -> Look { Look { fov: s.fov.to_f32(), bright: s.bright.to_f32() / 10.0, quality: s.quality.to_u64() } }
+
+/// Next to the program, so that it is found again wherever the game is started from.
+fn settings_path() -> str needs { Win32 } {
+    let name: Vec<u8> = Vec.filled(600, 0)
+    let n = Win32.module_file(0, mut name, 600)
+    name.truncate(n.to_u64())
+    let path = std.text.from_utf8(name) ?? "game.exe"
+    "$path.settings"
+}
+
+fn load_settings(path: str) -> Settings needs { std.sys.Fs } {
+    let s = Settings {}
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return s,
+        std.Malformed { .. } => return s,
+    }
+    let v: Vec<i64> = []
+    for word in text.split(" ") { v.push(std.num.parse_i64(word) ?? -1) }
+    if v.len() != 8 { return s }
+    Settings {
+        mouse: std.num.clamp(v[0], 1, 40), volume: std.num.clamp(v[1], 0, 10), bright: std.num.clamp(v[2], 5, 20), fov: std.num.clamp(v[3], 60, 100),
+        quality: std.num.clamp(v[4], 0, 4), flip: std.num.clamp(v[5], 0, 1), full: std.num.clamp(v[6], 0, 1), level: std.num.clamp(v[7], 0, 2),
+    }
+}
+
+/// Losing the settings is not worth stopping the game for, so a failure to save is ignored.
+fn save_settings(path: str, s: Settings) needs { std.sys.Fs } {
+    let text = "${s.mouse} ${s.volume} ${s.bright} ${s.fov} ${s.quality} ${s.flip} ${s.full} ${s.level}"
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn level_name(d: i64) -> str { match d { 0 => "Normal", 1 => "Hard", _ => "Nightmare" } }
+
+fn menu(screen: Screen, s: Settings) -> Vec<str> {
+    match screen {
+        .Title => ["Descend", "Difficulty:  ${level_name(s.level)}", "Settings", "Quit"],
+        .Paused => ["Carry on", "Settings", "Give up"],
+        .Over => ["Try again", "Back to title"],
+        .Play => [],
+        .Settings => [
+            "Mouse speed:  ${s.mouse}",
+            "Look up and down:  ${if s.flip == 1 { "Reversed" } else { "Normal" }}",
+            "Field of view:  ${s.fov}",
+            "Brightness:  ${s.bright * 10}%",
+            "Volume:  ${s.volume * 10}%",
+            "Picture:  ${match s.quality { 0 => "Automatic", 1 => "Low", 2 => "Medium", 3 => "High", _ => "Highest" }}",
+            "Full screen:  ${if s.full == 1 { "On" } else { "Off" }}",
+            "Done",
+        ],
+    }
+}
+
+/// Steps a number and wraps round at the ends.
+fn cycle(v: i64, by: i64, low: i64, high: i64) -> i64 { if v + by > high { low } else if v + by < low { high } else { v + by } }
+
+fn Settings.change(mut s: Settings, row: u64, by: i64) {
+    match row {
+        0 => { s.mouse = cycle(s.mouse, by, 1, 40) }
+        1 => { s.flip = 1 - s.flip }
+        2 => { s.fov = cycle(s.fov, by * 2, 60, 100) }
+        3 => { s.bright = cycle(s.bright, by, 5, 20) }
+        4 => { s.volume = cycle(s.volume, by, 0, 10) }
+        5 => { s.quality = cycle(s.quality, by, 0, 4) }
+        6 => { s.full = 1 - s.full }
+        _ => {}
+    }
+}
+
+const ROW: f32 = 58.0
+fn menu_top(screen: Screen) -> f32 { match screen { .Title => 560.0, .Settings => 330.0, .Over => 640.0, _ => 480.0 } }
+
+fn Gfx.menu(mut v: Gfx, screen: Screen, rows: Vec<str>, pick: u64) {
+    let mid = v.wide() * 0.5
+    let top = menu_top(screen)
+    for i in 0..rows.len() {
+        let y = top + i.to_f32() * ROW
+        if i == pick { v.box(mid - 250.0, y - 4.0, 500.0, 50.0, 0x8C1410, 0.5) }
+        v.text(PLAIN, 0.5, mid, y, 36.0, rows[i], if i == pick { 0xFFF6E8 } else { 0xB8AC9C }, 1.0)
+    }
+}
+
+/// Everything drawn over the scene on one screen.
+fn Gfx.overlay(mut v: Gfx, screen: Screen, back: Screen, g: Game, s: Settings, pick: u64, age: f32) {
+    let wide = v.wide()
+    let mid = wide * 0.5
+    let dim: u32 = 0xA89C8C
+    match screen {
+        .Play => v.hud(g, std.f32.min(1.0, age * 1.5)),
+        .Title => {
+            v.box(0.0, 0.0, wide, 1080.0, 0, 0.45)
+            v.text(FANCY, 0.5, mid, 190.0, 150.0, "Blood Dungeon", 0xC01A12, 1.0)
+            v.text(PLAIN, 0.5, mid, 372.0, 30.0, "Find the rune. Reach the portal. Kill the Blood Lord.", 0xD8CCBC, 1.0)
+            v.text(PLAIN, 0.5, mid, 912.0, 24.0, "WASD  move      Mouse  look      Left button  fire      Right button  aim      R  reload      V  strike      F  flashlight", dim, 1.0)
+            v.text(PLAIN, 0.5, mid, 950.0, 24.0, "Shift  run      Ctrl  crouch      1 2 3 or wheel  weapons      Esc  pause      F11  full screen", dim, 1.0)
+        }
+        .Paused => {
+            v.hud(g, 0.5)
+            v.box(0.0, 0.0, wide, 1080.0, 0, 0.55)
+            v.text(FANCY, 0.5, mid, 300.0, 96.0, "Paused", 0xF2E6D0, 1.0)
+        }
+        .Settings => {
+            v.box(0.0, 0.0, wide, 1080.0, 0, if back == .Title { 0.6 } else { 0.7 })
+            v.text(FANCY, 0.5, mid, 180.0, 80.0, "Settings", 0xF2E6D0, 1.0)
+            v.text(PLAIN, 0.5, mid, 860.0, 24.0, "Click or press right for more, left for less", dim, 1.0)
+        }
+        .Over => {
+            let a = std.f32.clamp(age - 0.6, 0.0, 1.0)
+            let won = g.status == .Won
+            v.box(0.0, 0.0, wide, 1080.0, 0, a * 0.45)
+            v.text(FANCY, 0.5, mid, 260.0, 130.0, if won { "Victory" } else { "You died" }, if won { 0xF0C860 } else { 0xC01A12 }, a)
+            v.text(PLAIN, 0.5, mid, 440.0, 32.0, if won { "The Blood Lord is dead" } else { "Level ${g.depth} of $LAST_LEVEL on ${level_name(g.difficulty.to_i64())}" }, 0xE8DFD0, a)
+            v.text(PLAIN, 0.5, mid, 490.0, 28.0, "${g.kills} killed    ${g.heads} by a shot to the head    ${g.time.to_i64() / 60} min ${g.time.to_i64() % 60} s", dim, a)
+            if a < 0.9 { return }
+        }
+    }
+    v.menu(screen, menu(screen, s), pick)
+}
+
+fn read_input(p: Pad, mouse: Mouse, g: Game, s: Settings, dt: f32) -> Input {
+    // Turning slows down while aiming, in step with how much closer everything looks.
+    let speed = s.mouse.to_f32() * 0.00016 * (1.0 - g.aim * 0.45)
+    let up: f32 = if s.flip == 1 { 1.0 } else { -1.0 }
+    let next = if mouse.wheel > 0 { (g.weapon + 2) % 3 } else if mouse.wheel < 0 { (g.weapon + 1) % 3 } else { 9 }
+    Input {
+        ahead: both(p.held('W') || p.held(UP), p.held('S') || p.held(DOWN)),
+        side: both(p.held('D'), p.held('A')),
+        turn: mouse.dx.to_f32() * speed + both(p.held(RIGHT), p.held(LEFT)) * 2.4 * dt,
+        tilt: mouse.dy.to_f32() * speed * up,
+        fire: p.held(1) || p.held(0x20),
+        aim: p.held(2),
+        run: p.held(SHIFT),
+        crouch: p.held(CTRL) || p.held('C'),
+        reload: p.hit('R'),
+        bash: p.hit('V'),
+        lamp: p.hit('F'),
+        weapon: if p.hit('1') { 0 } else if p.hit('2') { 1 } else if p.hit('3') { 2 } else { next },
+    }
+}
+
+/// Stirs the clock into the seed. Not by adding, which could grow past the largest number and stop the game.
+fn next_seed(seed: u64, now: u64) -> u64 { std.rand.splitmix_mix(seed ^ now) }
+
+fn run() -> u8 needs { std.sys.Clock, std.sys.Fs, Win32, GlCore, GlCall, Gdi, Wave, std.Unsafe } fails { GlError } {
+    let path = settings_path()
+    let set = load_settings(path)
+    let .Some(w) = Window.open(1280, 720, true) else { fail GlError { what: "Windows could not open a window for the graphics card." } }
+    if set.full == 1 { w.fill_screen(true) }
+    let size = w.size()
+    let v = new_gfx(w, size.0, size.1)?
+    let _ = GlCall.swap_every(GlCore.proc(c"wglSwapIntervalEXT"), 1)
+    let mixer = new_mixer()
+    mixer.start()
+
+    let pad = Pad { was: Vec.filled(256, false), now: Vec.filled(256, false) }
+    let mouse = Mouse {}
+    let seed = std.rand.splitmix_mix(std.sys.Clock.now())
+    let game = new_game(seed, 0)
+    let screen: Screen = .Title
+    let back: Screen = .Title
+    let pick: u64 = 0
+    let pointer = Point {}
+    let speed = false
+    let frame: f32 = 0.0166667
+    let grabbed = false
+    let age: f32 = 0.0
+    let time: f32 = 0.0
+    let last = std.sys.Clock.now()
+    while w.pump(mut mouse) {
+        let now = std.sys.Clock.now()
+        let dt = std.f32.clamp(((now - last) / 1000).to_f32() / 1_000_000.0, 0.0001, 0.1)
+        last = now
+        time += dt
+        frame += (dt - frame) * 0.05
+        age += dt
+        seed = next_seed(seed, now)
+        let focused = w.focused()
+        pad.read(focused)
+
+        let grab = focused && screen == .Play
+        if grab != grabbed {
+            w.grab(grab)
+            grabbed = grab
+            mouse = Mouse {}
+        }
+        if pad.hit(F3) { speed = !speed }
+        if pad.hit(F11) {
+            set.full = 1 - set.full
+            w.fill_screen(set.full == 1)
+            save_settings(path, set)
+            if grabbed {
+                // The middle of the window has moved.
+                w.grab(false)
+                w.grab(true)
+            }
+        }
+
+        // Menus answer to the arrow keys, the mouse, Enter and Esc.
+        let rows = menu(screen, set)
+        let was = screen
+        if screen == .Play {
+            if pad.hit(ESC) || pad.hit('P') || !focused { screen = .Paused }
+        } else if rows.len() > 0 && (screen != .Over || age > 1.6) {
+            if pad.hit(DOWN) || pad.hit('S') { pick = (pick + 1) % rows.len() }
+            if pad.hit(UP) || pad.hit('W') { pick = (pick + rows.len() - 1) % rows.len() }
+            let at = w.pointer()
+            let y = at.y.to_f32() * 1080.0 / v.h.to_f32() - menu_top(screen) + 6.0
+            let over = y >= 0.0 && y < rows.len().to_f32() * ROW && (at.x.to_f32() - v.w.to_f32() * 0.5).abs() * 1080.0 / v.h.to_f32() < 260.0
+            if over && (at.x != pointer.x || at.y != pointer.y || pad.hit(1)) { pick = std.num.min(rows.len() - 1, (y / ROW).to_u64()) }
+            pointer = at
+            let go = pad.hit(ENTER) || pad.hit(0x20) || pad.hit(1) && over
+            let by: i64 = if pad.hit(LEFT) { -1 } else if pad.hit(RIGHT) || go { 1 } else { 0 }
+            match screen {
+                .Title => {
+                    if go && pick == 0 {
+                        game = new_game(seed, set.level.to_u64())
+                        screen = .Play
+                    } else if by != 0 && pick == 1 {
+                        set.level = cycle(set.level, by, 0, 2)
+                        save_settings(path, set)
+                    } else if go && pick == 2 {
+                        back = .Title
+                        screen = .Settings
+                    } else if go && pick == 3 { let _ = Win32.destroy_window(w.handle) }
+                }
+                .Paused => {
+                    if pad.hit(ESC) || go && pick == 0 {
+                        screen = .Play
+                    } else if go && pick == 1 {
+                        back = .Paused
+                        screen = .Settings
+                    } else if go && pick == 2 {
+                        game = new_game(seed, 0)
+                        screen = .Title
+                    }
+                }
+                .Settings => {
+                    if pad.hit(ESC) || go && pick == 7 {
+                        screen = back
+                    } else if by != 0 {
+                        set.change(pick, by)
+                        if pick == 6 { w.fill_screen(set.full == 1) }
+                        save_settings(path, set)
+                    }
+                }
+                .Over => {
+                    if go && pick == 0 {
+                        game = new_game(seed, set.level.to_u64())
+                        screen = .Play
+                    } else if pad.hit(ESC) || go {
+                        game = new_game(seed, 0)
+                        screen = .Title
+                    }
+                }
+                .Play => {}
+            }
+        }
+
+        let heard: Vec<Noise> = []
+        let title = screen == .Title || screen == .Settings && back == .Title
+        if screen == .Play && was == .Play || title || screen == .Over {
+            // Long frames are cut into short steps, so nothing can jump through anything.
+            let input = if title { game.autopilot(dt) } else if screen == .Over { Input {} } else { read_input(pad, mouse, game, set, dt) }
+            let slow: f32 = if screen == .Over { 0.4 } else { 1.0 }
+            let parts = (dt * 60.0).ceil().to_u64()
+            for n in 0..parts {
+                if n > 0 {
+                    // Turning and single presses count once per frame.
+                    input.turn = 0.0
+                    input.tilt = 0.0
+                    input.reload = false
+                    input.bash = false
+                    input.lamp = false
+                    input.weapon = 9
+                }
+                game.step(input, dt * slow / parts.to_f32())
+                for s in game.sounds { heard.push(s) }
+            }
+            if title && game.status != .Playing { game = new_game(seed, 0) }
+            if screen == .Play && game.status != .Playing { screen = .Over }
+        }
+        mouse.dx = 0
+        mouse.dy = 0
+        mouse.wheel = 0
+        if screen != was {
+            pick = 0
+            age = 0.0
+        }
+
+        let quiet_menu = screen == .Paused || screen == .Settings
+        mixer.hear(game, heard, if title { 0.35 } else if quiet_menu { 0.0 } else { 1.0 }, dt)
+        mixer.pump(set.volume.to_f32() / 10.0)
+
+        let inside = w.size()
+        let look = set.look()
+        v.balance((std.sys.Clock.now() - now).to_f32() / 1_000_000.0, inside.0, inside.1, look, false)
+        let mood = Mood { dead: if screen == .Over && game.status == .Dead { age } else { 0.0 }, hide_gun: title }
+        v.scene(game, look, mood, time, dt)
+        v.overlay(screen, back, game, set, pick, age)
+        if speed { v.text(PLAIN, 0.0, 58.0, 58.0, 24.0, "${(1.0 / frame).round().to_i64()} frames a second, drawn at ${(v.scale * 100.0).round().to_i64()}% size", 0xE8DFD0, 1.0) }
+        v.finish(game, look, mood, time, Target { tex: 0, frame: 0, w: v.w, h: v.h })
+        // Waiting for the graphics card here measures it, and keeps the controls quick to answer.
+        GlCore.finish()
+        v.balance((std.sys.Clock.now() - now).to_f32() / 1_000_000.0, inside.0, inside.1, look, true)
+        mixer.pump(set.volume.to_f32() / 10.0)
+        let _ = Win32.swap(w.dc)
+        if !focused { Win32.sleep(30) }
+    }
+    mixer.stop()
+    if grabbed { let _ = Win32.clip_cursor(.None) }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    provide { Win32, GlCore, GlCall, Gdi, Wave, std.Unsafe } {
+        try {
+            if args.len() == 5 && args[0] == "--shot" {
+                shoot(args)?
+                0
+            } else {
+                run()?
+            }
+        } catch {
+            GlError { what } => {
+                std.sys.Stdio.eprintln(what)
+                let _ = Win32.message_box(0, c"This game needs a graphics card with OpenGL 4.3 and an up-to-date driver.", c"Blood Dungeon 3D", 0x10)
+                3
+            }
+            std.sys.IoError { .. } => 1,
+            std.Malformed { .. } => 2,
+            std.Overflow { .. } => 2,
+        }
+    }
+}

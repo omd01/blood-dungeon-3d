@@ -1,0 +1,127 @@
+/// Shared graphics code, and the programs that paint the stone and metal once at start.
+namespace dungeon3d
+
+pub const GLSL_HEAD: str = "#version 430 compatibility"
+
+/// One triangle that covers the whole picture, made without any vertex data.
+pub const FULL_VS: str = r"
+out vec2 uv;
+void main() {
+    vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+    uv = p;
+    gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}"
+
+pub const NOISE: str = r"
+float hash1(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+vec2 hash2(vec2 p) { vec3 q = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973)); q += dot(q, q.yzx + 33.33); return fract((q.xx + q.yz) * q.zy); }
+float hash3(vec3 p) { p = fract(p * 0.1031); p += dot(p, p.zyx + 31.32); return fract((p.x + p.y) * p.z); }
+float noise3(vec3 p) {
+    vec3 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(mix(hash3(i), hash3(i + vec3(1,0,0)), f.x), mix(hash3(i + vec3(0,1,0)), hash3(i + vec3(1,1,0)), f.x), f.y),
+               mix(mix(hash3(i + vec3(0,0,1)), hash3(i + vec3(1,0,1)), f.x), mix(hash3(i + vec3(0,1,1)), hash3(i + vec3(1,1,1)), f.x), f.y), f.z);
+}
+float fbm3(vec3 p) { return noise3(p) * 0.5 + noise3(p * 2.03 + 7.1) * 0.26 + noise3(p * 4.07 + 3.7) * 0.14 + noise3(p * 8.1) * 0.1; }
+"
+
+/// Paints one material. Every pattern repeats exactly, so walls show no seams.
+/// Pass 0 writes colour and roughness; pass 1 writes height, slope and shade in the cracks.
+pub const MATERIAL_FS: str = r"
+in vec2 uv;
+out vec4 color;
+uniform float layer, pass;
+float tile(vec2 p, float n) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    vec2 s = vec2(layer * 17.0 + 3.0, n);
+    return mix(mix(hash1(mod(i, n) + s), hash1(mod(i + vec2(1,0), n) + s), f.x),
+               mix(hash1(mod(i + vec2(0,1), n) + s), hash1(mod(i + vec2(1,1), n) + s), f.x), f.y);
+}
+float fbm(vec2 p, float n) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 6; i++) { v += a * tile(p * n, n); n *= 2.0; a *= 0.5; }
+    return v;
+}
+float ridge(vec2 p, float n) {
+    float v = 0.0, a = 0.5;
+    for (int i = 0; i < 4; i++) { v += a * (1.0 - abs(2.0 * tile(p * n, n) - 1.0)); n *= 2.0; a *= 0.5; }
+    return v;
+}
+// Distance to the nearest joint in x, and a number for this block in y.
+vec2 blocks(vec2 p, vec2 count, float wobble) {
+    p += (vec2(fbm(p, 6.0), fbm(p + 0.37, 6.0)) - 0.5) * wobble;
+    p += (vec2(fbm(p, 40.0), fbm(p + 0.37, 40.0)) - 0.5) * 0.011;
+    vec2 q = p * count;
+    float row = mod(floor(q.y), count.y);
+    q.x += 0.5 * mod(row, 2.0) + 0.23 * hash1(vec2(row, layer));
+    vec2 id = vec2(mod(floor(q.x), count.x), row);
+    vec2 f = fract(q);
+    vec2 e = min(f, 1.0 - f) / count;
+    float r = 0.0125;
+    vec2 k = max(r - e, 0.0);
+    float d = r - length(k);
+    return vec2(d / r, hash1(id + layer * 7.0));
+}
+float height(vec2 p) {
+    float rough = fbm(p, 8.0), fine = fbm(p + 0.5, 48.0), crack = ridge(p, 5.0);
+    // Small pits where the stone has flaked away.
+    float pit = smoothstep(0.60, 0.74, fbm(p + 0.21, 20.0)) * 0.16;
+    rough -= pit * 1.6;
+    if (layer < 0.5) {
+        vec2 b = blocks(p, vec2(2.0, 4.0), 0.02);
+        float chip = smoothstep(0.35, 0.75, rough) * 0.35;
+        float h = smoothstep(0.0, 0.55, b.x - chip * (1.0 - b.x)) * 0.62 + b.y * 0.14;
+        return h + (rough - 0.5) * 0.42 + (fine - 0.5) * 0.24 - smoothstep(0.84, 0.95, crack) * 0.3;
+    }
+    if (layer < 1.5) {
+        vec2 b = blocks(p, vec2(3.0, 3.0), 0.012);
+        float h = smoothstep(0.0, 0.4, b.x) * 0.55 + b.y * 0.12;
+        return h + (rough - 0.5) * 0.34 + (fine - 0.5) * 0.2 - smoothstep(0.84, 0.95, crack) * 0.3;
+    }
+    if (layer < 2.5) return fbm(p, 4.0) * 0.75 + ridge(p + 0.2, 3.0) * 0.3 + (fine - 0.5) * 0.24 - pit - 0.1;
+    vec2 b = blocks(p, vec2(4.0, 10.0), 0.012);
+    float h = smoothstep(0.0, 0.5, b.x) * 0.6 + b.y * 0.16;
+    return h + (rough - 0.5) * 0.4 + (fine - 0.5) * 0.24;
+}
+void main() {
+    vec2 p = uv;
+    if (pass > 0.5) {
+        float h = height(p);
+        float e = 1.0 / 1024.0;
+        float dx = height(p + vec2(e, 0)) - height(p - vec2(e, 0));
+        float dy = height(p + vec2(0, e)) - height(p - vec2(0, e));
+        float wide = 0.0;
+        for (int i = 0; i < 8; i++) { float a = float(i) * 0.785; wide += height(p + 0.012 * vec2(cos(a), sin(a))); }
+        float ao = clamp(1.0 - (wide / 8.0 - h) * 2.2, 0.0, 1.0);
+        color = vec4(clamp(h, 0.0, 1.0), clamp(vec2(dx, dy) * 3.2 * 0.5 + 0.5, 0.0, 1.0), ao);
+        return;
+    }
+    float stain = fbm(p + 0.7, 3.0), grain = fbm(p + 0.1, 64.0), speck = fbm(p, 24.0);
+    vec3 c; float r;
+    if (layer < 0.5) {
+        vec2 b = blocks(p, vec2(2.0, 4.0), 0.02);
+        c = mix(vec3(0.21, 0.19, 0.17), vec3(0.36, 0.33, 0.29), b.y) * (0.6 + 0.8 * speck);
+        c = mix(c, vec3(0.09, 0.08, 0.07), smoothstep(0.5, 0.15, b.x) * 0.8);
+        r = 0.82 - 0.2 * stain;
+    } else if (layer < 1.5) {
+        vec2 b = blocks(p, vec2(3.0, 3.0), 0.012);
+        c = mix(vec3(0.15, 0.14, 0.13), vec3(0.27, 0.25, 0.225), b.y) * (0.6 + 0.8 * speck);
+        c = mix(c, vec3(0.05, 0.045, 0.04), smoothstep(0.45, 0.1, b.x) * 0.85);
+        r = 0.62 - 0.25 * stain;
+    } else if (layer < 2.5) {
+        c = mix(vec3(0.13, 0.12, 0.115), vec3(0.25, 0.23, 0.21), speck) * (0.6 + 0.7 * stain);
+        r = 0.9;
+    } else {
+        vec2 b = blocks(p, vec2(4.0, 10.0), 0.012);
+        c = mix(vec3(0.19, 0.085, 0.055), vec3(0.32, 0.16, 0.1), b.y) * (0.55 + 0.9 * speck);
+        c = mix(c, vec3(0.17, 0.155, 0.14), smoothstep(0.5, 0.15, b.x) * 0.9);
+        r = 0.85 - 0.15 * stain;
+    }
+    float h = height(p);
+    c *= 0.45 + 1.1 * stain;
+    c *= 0.55 + 0.9 * grain;
+    // Dirt settles in the hollows, and raised edges are worn pale.
+    c *= mix(0.35, 1.18, smoothstep(0.15, 0.75, h));
+    color = vec4(pow(c, vec3(1.0 / 2.2)), r);
+}"

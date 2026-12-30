@@ -1,0 +1,9 @@
+Package {
+    name: "dungeon3d"
+    version: "0.2.0"
+    entry: "dungeon3d.main"
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        windows: Link { libs: ["user32", "gdi32", "winmm", "opengl32", "kernel32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

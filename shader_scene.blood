@@ -1,0 +1,780 @@
+/// The scene: every pixel follows a ray through solid 3D shapes and works out the light there.
+namespace dungeon3d
+
+pub const SCENE_COMMON: str = r"
+in vec2 uv;
+out vec4 color;
+uniform vec4 cam;      // x, y, z, time
+uniform vec4 look;     // yaw, pitch, roll, focal length
+uniform vec4 screen;   // width, height, frame number, reflections on
+uniform vec4 counts;   // lights, entities, decals, rune
+uniform vec4 lightP[12], lightC[12];
+uniform vec4 entA[24], entB[24], entC[24];
+uniform vec4 decals[32];
+uniform vec4 gunA, gunB;
+uniform sampler2D fieldTex, lightTex;
+uniform sampler2DArray matA, matB;
+const vec3 WARM = vec3(1.0, 0.50, 0.20);
+float T;
+vec3 AIM;
+// The flashlight's beam: bright in the middle, a soft edge, and a faint spill around it.
+float beam(vec3 l) { float c = dot(-l, AIM); return smoothstep(0.90, 0.985, c) * 0.75 + smoothstep(0.978, 0.996, c) * 0.35 + 0.035 * smoothstep(0.4, 0.9, c); }
+mat2 rot(float a) { float c = cos(a), s = sin(a); return mat2(c, s, -s, c); }
+float smin(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+float smax(float a, float b, float k) { return -smin(-a, -b, k); }
+float cap(vec3 p, vec3 a, vec3 b, float ra, float rb) {
+    vec3 d = b - a; float h = clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0);
+    return length(p - a - d * h) - mix(ra, rb, h);
+}
+float ell(vec3 p, vec3 r) { float k = length(p / r); return k * (k - 1.0) / max(length(p / (r * r)), 1e-4); }
+float box(vec3 p, vec3 b, float r) { vec3 q = abs(p) - b + r; return length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0) - r; }
+float tube(vec3 p, float r, float h) { vec2 d = vec2(length(p.xy) - r, abs(p.z) - h); return min(max(d.x, d.y), 0.0) + length(max(d, 0.0)); }
+float jitter(vec2 px) { return fract(52.9829189 * fract(dot(px + 5.588238 * mod(screen.z, 64.0), vec2(0.06711056, 0.00583715)))); }
+"
+
+/// Stone: walls, vaulted ceiling and floor.
+pub const SCENE_WORLD: str = r"
+float field(vec2 p) { return textureLod(fieldTex, p / 32.0, 0.0).r; }
+float rib(vec2 p) { vec2 q = abs(mod(p, 2.0) - 1.0); return 1.0 - smoothstep(0.07, 0.15, min(q.x, q.y)); }
+float vault(float d) { return 1.18 + 0.78 * (1.0 - exp(-1.5 * max(d, 0.0))); }
+// x: distance, y: which surface (0 wall, 1 floor, 2 ceiling).
+vec2 stone(vec3 p) {
+    float d = field(p.xy), r = rib(p.xy);
+    float foot = 0.05 * (1.0 - smoothstep(0.13, 0.17, p.z));
+    float ledge = 0.045 * smoothstep(0.045, 0.02, abs(p.z - 1.13));
+    float wall = d - 0.055 * r - foot - ledge;
+    float top = (vault(d) - 0.075 * r - p.z) * 0.62;
+    vec2 o = vec2(wall, 0.0);
+    if (p.z < o.x) o = vec2(p.z, 1.0);
+    if (top < o.x) o = vec2(top, 2.0);
+    return o;
+}
+vec3 stoneNormal(vec3 p) {
+    vec2 e = vec2(0.006, -0.006);
+    return normalize(e.xyy * stone(p + e.xyy).x + e.yyx * stone(p + e.yyx).x + e.yxy * stone(p + e.yxy).x + e.xxx * stone(p + e.xxx).x);
+}
+vec2 wallDir(vec2 p) {
+    vec2 e = vec2(0.03, 0.0);
+    return vec2(field(p + e) - field(p - e), field(p + e.yx) - field(p - e.yx));
+}
+float layerAt(vec3 p, float kind) {
+    if (kind > 1.5) return 2.0;
+    if (kind > 0.5) return 1.0;
+    return hash1(floor(p.xy / 7.0) + 4.0) > 0.62 ? 3.0 : 0.0;
+}
+vec2 stoneUv(vec3 p, float kind) {
+    if (kind > 0.5) return p.xy / (kind > 1.5 ? 2.0 : 1.5);
+    vec2 g = wallDir(p.xy);
+    return vec2(abs(g.x) > abs(g.y) ? p.y : p.x, p.z) / 1.35;
+}
+float relief(float kind) { return kind > 1.5 ? 0.07 : kind > 0.5 ? 0.022 : 0.042; }
+float traceStone(vec3 ro, vec3 rd, float far, out float kind) {
+    float t = 0.02; kind = 0.0;
+    for (int i = 0; i < 110; i++) {
+        vec3 p = ro + rd * t;
+        vec2 h = stone(p);
+        float d = h.x;
+        if (d < 0.075) {
+            float lod = clamp(log2(t * 1.6), 0.0, 5.0);
+            float up = textureLod(matB, vec3(stoneUv(p, h.y), layerAt(p, h.y)), lod).r;
+            d += (0.55 - up) * relief(h.y);
+            d *= 0.6;
+        }
+        if (d < 0.0006 + 0.0007 * t) { kind = h.y; return t; }
+        t += d * 0.85;
+        if (t > far) break;
+    }
+    kind = stone(ro + rd * t).y;
+    return min(t, far);
+}
+float coarse(vec3 ro, vec3 rd, float far) {
+    float t = 0.03;
+    for (int i = 0; i < 40; i++) {
+        float d = stone(ro + rd * t).x;
+        if (d < 0.004) break;
+        t += d;
+        if (t > far) return far;
+    }
+    return t;
+}
+"
+
+/// Monsters and things, each a smooth solid shape. y is the material.
+pub const SCENE_MODELS: str = r"
+vec2 pick(vec2 a, vec2 b) { return a.x < b.x ? a : b; }
+vec2 monster(vec3 p, int kind, vec4 B, vec4 C) {
+    float dead = B.w, atk = B.z, ph = B.y;
+    float fall = dead * dead * (3.0 - 2.0 * dead);
+    p.z -= 0.085 * fall;
+    p.xz = rot(-1.63 * fall) * p.xz;
+    float w = kind == 0 ? 0.82 : kind == 1 ? 1.0 : kind == 2 ? 1.42 : 1.38;
+    // Far from the body a simple shape around it is enough.
+    float around = cap(p, vec3(0.03, 0, 0.12), vec3(0.05 + 0.1 * atk, 0, 1.0), 0.30 * w, 0.31 * w + 0.17 * atk + (kind == 3 ? 0.16 : 0.0)) - 0.02;
+    if (around > 0.09) return vec2(around, 1.0);
+    float side = p.y < 0.0 ? -1.0 : 1.0;
+    vec3 q = vec3(p.x, abs(p.y), p.z);
+    float live = 1.0 - fall;
+    float sw = sin(ph) * side * live;
+    float breathe = sin(T * 2.3 + C.y * 6.0) * 0.006 * live;
+    // Legs. The body sinks so that the lower foot always touches the floor.
+    { float s1 = sin(ph) * live, u1 = max(0.0, -cos(ph)) * 0.7 * live, u2 = max(0.0, cos(ph)) * 0.7 * live;
+      float f1 = 0.5 - 0.255 * cos(s1 * 0.45 + 0.28) - 0.245 * cos(s1 * 0.35 - 0.3 - u1);
+      float f2 = 0.5 - 0.255 * cos(-s1 * 0.45 + 0.28) - 0.245 * cos(-s1 * 0.35 - 0.3 - u2);
+      float sink = (min(f1, f2) - 0.034) * live; p.z += sink; q.z += sink; }
+    float a1 = sw * 0.45 + 0.28 + fall * 0.25 * side, a2 = sw * 0.35 - 0.3 - max(0.0, -cos(ph) * side) * 0.7 * live;
+    vec3 hip = vec3(-0.01, 0.07 * (kind < 2 ? w : w * 0.9), 0.5);
+    vec3 knee = hip + 0.255 * vec3(sin(a1), 0.1, -cos(a1));
+    vec3 foot = knee + 0.245 * vec3(sin(a2), 0.05, -cos(a2));
+    float leg = cap(q, hip, knee, 0.068 * w, 0.046 * w);
+    leg = smin(leg, cap(q, knee, foot, 0.05 * w, 0.026 * w), 0.03);
+    leg = smin(leg, length((q - knee - vec3(-0.035, 0, -0.07)) / vec3(1, 1, 1.7)) - 0.032 * w, 0.03);
+    leg = smin(leg, ell(q - foot - vec3(0.045, 0.008, -0.004), vec3(0.082, 0.036, 0.026) * w), 0.03);
+    for (int i = 0; i < 3; i++) { vec3 o = foot + vec3(0.095, 0.03 - float(i) * 0.024, -0.008) * w; leg = smin(leg, cap(q, o, o + vec3(0.035, 0.004, -0.008), 0.014 * w, 0.008 * w), 0.012); }
+    // Upper body leans into each blow.
+    float lean = (kind == 0 ? 0.34 : 0.2) * live + atk * 0.3;
+    vec3 u = q - vec3(0, 0, 0.52);
+    u.xz = rot(lean) * u.xz;
+    vec3 us = vec3(u.x, u.y * side, u.z);
+    float body = ell(u - vec3(0.0, 0, 0.0), vec3(0.075 * w, 0.095 * (kind < 2 ? w : w * 0.86), 0.085 * w));
+    body = smin(body, ell(u - vec3(0.012, 0, 0.1), vec3(0.066 + breathe, kind < 2 ? 0.082 : 0.1, 0.1) * w), 0.05);
+    body = smin(body, ell(u - vec3(0.005, 0, 0.235), vec3(0.094 + breathe, 0.142, 0.112) * vec3(w, w, 1.0)), 0.06);
+    body = smin(body, ell(u - vec3(0.066 * w, 0.055 * w, 0.255), vec3(0.04, 0.062, 0.048) * w), 0.025);
+    body = smin(body, cap(u, vec3(-0.02, 0, 0.375), vec3(-0.01, 0.135 * w, 0.31), 0.05 * w, 0.05 * w), 0.05);
+    if (kind == 0) body += 0.0045 * sin(u.z * 150.0) * smoothstep(0.02, 0.09, u.x + 0.03) * smoothstep(0.1, 0.16, u.z) * smoothstep(0.33, 0.27, u.z);
+    body += 0.012 * smoothstep(0.018, 0.0, u.y) * smoothstep(0.0, 0.08, u.x) * smoothstep(0.36, 0.2, u.z);
+    if (kind != 0) { float ab = abs(fract(u.z * 13.0) - 0.5); body += 0.006 * smoothstep(0.12, 0.0, ab) * smoothstep(0.03, 0.08, u.x) * smoothstep(0.19, 0.15, u.z); }
+    // Arms
+    vec3 S = vec3(0.0, 0.158 * w, 0.31);
+    float up = atk;
+    vec3 E = S + mix(vec3(0.02 - sw * 0.05, 0.055, -0.19), vec3(0.12, 0.08, 0.1), up);
+    vec3 H = E + mix(vec3(0.1 - sw * 0.07, -0.01, -0.165), vec3(0.17, -0.035, 0.09), up);
+    float arm = cap(u, S, E, 0.056 * w, 0.036 * w);
+    arm = smin(arm, length(u - S - vec3(0, 0.008, 0)) - 0.066 * w, 0.03);
+    arm = smin(arm, cap(u, E, H, 0.041 * w, 0.023 * w), 0.02);
+    arm = smin(arm, length(u - H) - 0.029 * w, 0.02);
+    float skin = smin(smin(body, leg, 0.05), arm, 0.03);
+    vec3 fd = normalize(mix(vec3(0.45, 0, -0.9), vec3(0.95, -0.1, -0.3), up));
+    float claw = 1.0;
+    for (int i = 0; i < 4; i++) {
+        vec3 o = H + vec3(0.0, (float(i) - 1.5) * 0.017 * w, 0.0) + fd * 0.02;
+        vec3 k = o + (fd + vec3(0.1, (float(i) - 1.5) * 0.16, 0.15)) * 0.045;
+        skin = smin(skin, cap(u, o, k, 0.011 * w, 0.008 * w), 0.008);
+        claw = min(claw, cap(u, k, k + (fd + vec3(-0.1, 0, -0.45)) * (kind == 0 ? 0.038 : 0.05), 0.0075, 0.001));
+    }
+    // Head
+    vec3 h = u - vec3(0.055, 0, 0.445);
+    h.xz = rot(-lean * 0.85 + 0.06 * sin(T * 1.7 + C.y * 9.0) * live) * h.xz;
+    skin = smin(skin, cap(u, vec3(0.0, 0, 0.34), vec3(0.045, 0, 0.42), 0.05, 0.04), 0.035);
+    float skull = ell(h - vec3(-0.008, 0, 0.018), vec3(0.077, 0.06, 0.07));
+    skull = smin(skull, ell(h - vec3(0.05, 0, -0.02), vec3(0.036, 0.04, 0.04)), 0.03);
+    skull = smin(skull, cap(h, vec3(0.058, 0.0, 0.028), vec3(0.044, 0.05, 0.034), 0.0135, 0.011), 0.014);
+    skull = smin(skull, length((h - vec3(0.047, 0.036, -0.012)) / vec3(1, 0.8, 0.8)) - 0.016, 0.018);
+    skull = smax(skull, -(length((h - vec3(0.073, 0.026, 0.008)) / vec3(1, 1.15, 0.8)) - 0.0145), 0.01);
+    skull = smax(skull, -ell(h - vec3(0.086, 0.0065, -0.011), vec3(0.008, 0.0045, 0.009)), 0.004);
+    float open = 0.012 + 0.032 * atk + 0.018 * fall;
+    float jaw = ell(h - vec3(0.042, 0, -0.052 - open), vec3(0.042, 0.035, 0.017));
+    jaw = smin(jaw, cap(h, vec3(0.005, 0.045, -0.02), vec3(0.035, 0.03, -0.05 - open), 0.013, 0.013), 0.014);
+    skull = smax(skull, -ell(h - vec3(0.075, 0, -0.045 - open * 0.4), vec3(0.036, 0.028, 0.006 + open * 0.55)), 0.006);
+    skin = smin(skin, smin(skull, jaw, 0.012), 0.02);
+    vec2 r = vec2(skin, 1.0);
+    // Teeth, eyes, horns
+    float ty = (fract(h.y / 0.0095) - 0.5) * 0.0095;
+    float arc = 0.077 - h.y * h.y * 11.0;
+    float th = cap(vec3(h.x - arc, ty, h.z + 0.037), vec3(0), vec3(0, 0, -0.013), 0.0036, 0.0008);
+    th = min(th, cap(vec3(h.x - arc + 0.003, ty, h.z + 0.05 + open), vec3(0), vec3(0, 0, 0.012), 0.0034, 0.0008));
+    th = max(th, h.y - 0.026);
+    float bone = min(th, claw);
+    if (kind > 0) {
+        float s = kind == 3 ? 1.75 : kind == 2 ? 1.25 : 1.0;
+        vec3 a = vec3(0.012, 0.04, 0.062), b = a + vec3(-0.012, 0.045, 0.028) * s, c = b + vec3(0.02, 0.02, 0.05) * s, d = c + vec3(0.035, -0.012, 0.04) * s;
+        float horn = smin(cap(h, a, b, 0.0185, 0.0145), cap(h, b, c, 0.0145, 0.0095), 0.008);
+        horn = smin(horn, cap(h, c, d, 0.0095, 0.0012), 0.006);
+        horn += 0.0012 * sin(length(h - a) * 420.0);
+        bone = min(bone, horn);
+        for (int i = 0; i < 4; i++) { float z = float(i) * 0.075; bone = min(bone, cap(u, vec3(-0.085 * w, 0, 0.12 + z), vec3(-0.085 * w - 0.05, 0, 0.14 + z), 0.013, 0.001)); }
+    }
+    r = pick(r, vec2(bone, 2.0));
+    r = pick(r, vec2(length(h - vec3(0.0655, 0.026, 0.008)) - 0.0096, 3.0));
+    if (kind >= 2) {
+        // Iron shoulder plates, bracers and belt
+        vec3 s = u - S - vec3(0.0, 0.018, 0.02);
+        float pl = max(abs(length(s / vec3(1, 1, 0.9)) - 0.088 * w) - 0.006, -s.z - 0.012);
+        pl = min(pl, max(abs(length(s - vec3(0, 0.01, -0.03)) - 0.079 * w) - 0.005, max(-s.z - 0.055, s.z - 0.0)));
+        vec3 ax = normalize(H - E); vec3 pe = u - E; float al = dot(pe, ax);
+        pl = min(pl, max(abs(length(pe - ax * al) - 0.044 * w) - 0.005, abs(al - 0.085) - 0.052));
+        pl = min(pl, max(abs(length(u.xy / vec2(0.8, 1.0)) - 0.105 * w) - 0.007, abs(u.z - 0.02) - 0.026));
+        if (kind == 3) for (int i = 0; i < 3; i++) { float k = float(i) - 1.0; pl = min(pl, cap(s, vec3(k * 0.05, 0.05, 0.07) * w, vec3(k * 0.085, 0.09, 0.17) * w, 0.016, 0.001)); }
+        r = pick(r, vec2(pl, 4.0));
+    }
+    return r;
+}
+vec2 thing(vec3 p, int kind, vec4 B, vec4 C) {
+    if (kind == 10) {
+        vec2 r = vec2(box(p - vec3(0, 0, 0.085), vec3(0.075, 0.12, 0.08), 0.014), 20.0);
+        r.x = max(r.x, -(abs(p.z - 0.115) - 0.0025) * 1.0 - 0.0) < r.x ? r.x : r.x;
+        float seam = abs(p.z - 0.112) - 0.003;
+        r.x = smax(r.x, -max(seam, -(r.x + 0.004)), 0.002);
+        vec3 c = vec3(abs(p.x) - 0.075, p.y, p.z - 0.08);
+        float cr = min(box(c, vec3(0.003, 0.034, 0.011), 0.001), box(c, vec3(0.003, 0.011, 0.034), 0.001));
+        vec3 t = p - vec3(0, 0, 0.165); vec2 tc = abs(t.xy);
+        cr = min(cr, min(box(t, vec3(0.034, 0.011, 0.002), 0.001), box(t, vec3(0.011, 0.034, 0.002), 0.001)));
+        r = pick(r, vec2(cr, 21.0));
+        vec3 g = p - vec3(0, 0, 0.17);
+        r = pick(r, vec2(max(length(vec2(length(g.yz * vec2(1, 1.25)) - 0.036, g.x)) - 0.0055, -g.z), 5.0));
+        return r;
+    }
+    if (kind == 11 || kind == 16) {
+        float open = kind == 11 ? 1.0 : 0.0;
+        vec3 q = p - vec3(0, 0, 0.055);
+        float b = max(box(q, vec3(0.065, 0.1, 0.055), 0.006), -box(q - vec3(0, 0, 0.02), vec3(0.058, 0.093, 0.055), 0.004));
+        vec2 r = vec2(b, open > 0.5 ? 22.0 : 23.0);
+        vec3 s = q; vec2 n = open > 0.5 ? vec2(0.029, 0.031) : vec2(0.016, 0.0165);
+        vec2 id = clamp(round(s.xy / n), vec2(open > 0.5 ? -1 : -3, open > 0.5 ? -2 : -5), vec2(open > 0.5 ? 1 : 3, open > 0.5 ? 2 : 5));
+        s.xy -= id * n;
+        float rad = open > 0.5 ? 0.0125 : 0.0065;
+        r = pick(r, vec2(tube(s - vec3(0, 0, 0.0), rad, 0.052) - 0.001, open > 0.5 ? (s.z > 0.036 ? 6.0 : 24.0) : 6.0));
+        return r;
+    }
+    if (kind == 12) {
+        vec3 q = p - vec3(0, 0, 0.62 + 0.04 * sin(T * 1.8));
+        q.xy = rot(T * 0.9) * q.xy;
+        float ring = length(vec2(length(q.yz) - 0.13, q.x)) - 0.014;
+        ring = min(ring, length(vec2(length(q.yz) - 0.165, q.x)) - 0.006);
+        for (int i = 0; i < 4; i++) { q.yz = rot(1.5708) * q.yz; ring = min(ring, cap(q, vec3(0, 0, 0.12), vec3(0, 0, 0.2), 0.013, 0.001)); }
+        vec2 r = vec2(ring, 6.0);
+        vec3 g = abs(q); float gem = (g.x * 1.4 + g.y + g.z * 0.75 - 0.068) * 0.5;
+        r = pick(r, vec2(gem, 25.0));
+        float ped = max(length(p.xy) - mix(0.17, 0.11, smoothstep(0.0, 0.22, p.z)) - 0.02 * smoothstep(0.03, 0.0, abs(p.z - 0.24)), p.z - 0.26);
+        return pick(r, vec2(ped * 0.8, 9.0));
+    }
+    if (kind == 13) {
+        float a = atan(p.y, p.x), l = length(p.xy);
+        float d = max(l - 0.44, p.z - 0.05);
+        d = min(d, max(l - 0.35, p.z - 0.1));
+        d = max(d, -(max(abs(l - 0.3) - 0.012, 0.085 - p.z)));
+        float s = mod(a + 0.3927, 0.7854) - 0.3927;
+        vec3 q = vec3(l * cos(s) - 0.395, l * sin(s), p.z);
+        d = min(d, box(q - vec3(-0.02 * smoothstep(0.0, 0.5, p.z), 0, 0.2), vec3(0.028 - 0.02 * clamp(p.z, 0.0, 0.8), 0.03 - 0.022 * clamp(p.z, 0.0, 0.8), 0.24), 0.008) * 0.8);
+        return vec2(d, 9.0);
+    }
+    if (kind == 14) {
+        float l = length(p.xy), a = atan(p.y, p.x);
+        float r0 = 0.165 + 0.028 * (1.0 - pow(abs(p.z - 0.26) / 0.26, 2.0));
+        float d = max(l - r0 + 0.004 * smoothstep(0.42, 0.5, abs(fract(a * 2.5465) - 0.5)), abs(p.z - 0.26) - 0.255);
+        d = max(d, -max(l - 0.15, abs(p.z - 0.52) - 0.02));
+        vec2 r = vec2(d * 0.85, 7.0);
+        float z = abs(p.z - 0.26);
+        float hoop = max(abs(l - r0) - 0.007, min(abs(z - 0.11), abs(z - 0.225)) - 0.016);
+        return pick(r, vec2(hoop * 0.85, 5.0));
+    }
+    // A torch: an iron cage on a bracket, leaning out from the wall.
+    vec3 q = p; q.xz = rot(-0.28) * q.xz;
+    float d = max(length(q.xy) - 0.017, abs(q.z + 0.13) - 0.13);
+    vec2 r = vec2(d, 8.0);
+    float cage = max(abs(length(q.xy) - mix(0.022, 0.05, smoothstep(-0.02, 0.06, q.z))) - 0.004, abs(q.z - 0.02) - 0.045);
+    float at = atan(q.y, q.x); cage = max(cage, 0.006 - min(abs(q.z - 0.06), abs(fract(at * 0.95493) - 0.5) * 0.06) * 0.0 - 0.006);
+    cage = min(cage, cap(p, vec3(-0.1, 0, -0.16), vec3(0.03, 0, -0.12), 0.01, 0.01));
+    cage = min(cage, box(p - vec3(-0.095, 0, -0.16), vec3(0.008, 0.035, 0.07), 0.004));
+    return pick(r, vec2(cage, 5.0));
+}
+vec2 entity(vec3 p, int i, out vec3 lp) {
+    vec4 A = entA[i];
+    int kind = int(A.w + 0.5);
+    p -= A.xyz;
+    p.xy = rot(-entB[i].x) * p.xy;
+    float s = entC[i].z;
+    lp = p / s;
+    vec2 r = kind < 10 ? monster(lp, kind, entB[i], entC[i]) : thing(lp, kind, entB[i], entC[i]);
+    return vec2(r.x * s, r.y);
+}
+vec4 ball(int i) {
+    int kind = int(entA[i].w + 0.5);
+    float s = entC[i].z;
+    if (kind < 10) return vec4(entA[i].xyz + vec3(0, 0, mix(0.58, 0.15, entB[i].w) * s) - vec3(cos(entB[i].x), sin(entB[i].x), 0) * entB[i].w * 0.45 * s, 0.72 * s);
+    if (kind == 13) return vec4(entA[i].xyz + vec3(0, 0, 0.18), 0.52);
+    if (kind == 12) return vec4(entA[i].xyz + vec3(0, 0, 0.42), 0.48);
+    if (kind == 14) return vec4(entA[i].xyz + vec3(0, 0, 0.26), 0.34);
+    if (kind == 15) return vec4(entA[i].xyz + vec3(0, 0, -0.08), 0.22);
+    return vec4(entA[i].xyz + vec3(0, 0, 0.09), 0.19);
+}
+float hitEntities(vec3 ro, vec3 rd, float far, out int id) {
+    id = -1;
+    for (int i = 0; i < int(counts.y); i++) {
+        vec4 b = ball(i);
+        vec3 o = ro - b.xyz;
+        float m = dot(o, rd), c = dot(o, o) - b.w * b.w, k = m * m - c;
+        if (k < 0.0) continue;
+        k = sqrt(k);
+        float t = max(-m - k, 0.02), end = min(-m + k, far);
+        vec3 lp;
+        for (int j = 0; j < 64 && t < end; j++) {
+            float d = entity(ro + rd * t, i, lp).x;
+            if (d < 0.0006 + 0.0006 * t) { far = t; id = i; break; }
+            t += d * 0.8;
+        }
+    }
+    return far;
+}
+"
+
+/// The weapons in the player's hands. x is right, y is up, z is forward.
+pub const SCENE_GUNS: str = r"
+float finger(vec3 p, vec3 a, vec3 b, vec3 c, float r) { return smin(cap(p, a, b, r, r * 0.95), cap(p, b, c, r * 0.95, r * 0.8), 0.004); }
+vec2 hands(vec3 p, vec3 grip, vec3 fore, float under) {
+    // Right hand around the grip
+    vec3 q = p - grip;
+    float g = box(q - vec3(0.004, -0.005, -0.024), vec3(0.017, 0.036, 0.012), 0.011);
+    for (int i = 0; i < 3; i++) {
+        float y = 0.012 - float(i) * 0.0185;
+        g = smin(g, finger(q, vec3(0.021, y, -0.016), vec3(0.021, y - 0.002, 0.021), vec3(-0.014, y - 0.003, 0.025), 0.0092), 0.005);
+    }
+    g = smin(g, finger(q, vec3(0.02, 0.03, -0.01), vec3(0.018, 0.034, 0.03), vec3(0.008, 0.033, 0.047), 0.0088), 0.006);
+    g = smin(g, finger(q, vec3(-0.012, 0.02, -0.03), vec3(-0.019, 0.032, -0.004), vec3(-0.018, 0.034, 0.024), 0.0095), 0.008);
+    float s = cap(q, vec3(0.014, -0.045, -0.055), vec3(0.075, -0.2, -0.26), 0.027, 0.045);
+    g = smin(g, cap(q, vec3(0.005, -0.012, -0.028), vec3(0.014, -0.045, -0.055), 0.021, 0.024), 0.02);
+    // Left hand: under the barrel, or wrapped around the right hand on a pistol
+    vec3 f = p - fore;
+    float h;
+    if (under > 0.5) {
+        h = box(f - vec3(-0.004, -0.03, 0.0), vec3(0.02, 0.011, 0.036), 0.01);
+        for (int i = 0; i < 4; i++) {
+            float z = 0.03 - float(i) * 0.0195;
+            h = smin(h, finger(f, vec3(0.012, -0.031, z), vec3(0.031, -0.014, z), vec3(0.026, 0.008, z), 0.0095), 0.006);
+        }
+        h = smin(h, finger(f, vec3(-0.02, -0.03, -0.01), vec3(-0.032, -0.01, 0.006), vec3(-0.027, 0.01, 0.018), 0.0098), 0.008);
+        s = min(s, cap(f, vec3(-0.02, -0.055, -0.05), vec3(-0.1, -0.2, -0.24), 0.029, 0.046));
+        h = smin(h, cap(f, vec3(-0.006, -0.034, -0.015), vec3(-0.02, -0.055, -0.05), 0.021, 0.025), 0.02);
+    } else {
+        h = box(q - vec3(-0.021, -0.012, 0.0), vec3(0.011, 0.034, 0.024), 0.01);
+        for (int i = 0; i < 4; i++) {
+            float y = 0.013 - float(i) * 0.0185;
+            h = smin(h, finger(q, vec3(-0.025, y, 0.012), vec3(-0.012, y - 0.002, 0.038), vec3(0.018, y - 0.004, 0.035), 0.0092), 0.005);
+        }
+        h = smin(h, finger(q, vec3(-0.026, 0.018, -0.01), vec3(-0.026, 0.026, 0.01), vec3(-0.02, 0.026, 0.036), 0.0092), 0.006);
+        s = min(s, cap(q, vec3(-0.032, -0.05, -0.03), vec3(-0.12, -0.19, -0.23), 0.028, 0.046));
+        h = smin(h, cap(q, vec3(-0.024, -0.02, -0.008), vec3(-0.032, -0.05, -0.03), 0.02, 0.025), 0.02);
+    }
+    return pick(vec2(min(g, h), 32.0), vec2(s, 33.0));
+}
+vec2 gun(vec3 p) {
+    int id = int(gunA.x + 0.5);
+    float kick = gunA.y, load = gunA.z;
+    float drop = sin(clamp(load, 0.0, 1.0) * 3.14159);
+    vec2 r;
+    if (id == 0) {
+        float back = kick * 0.032;
+        vec3 s = p + vec3(0, 0, back);
+        float sl = box(s, vec3(0.0125, 0.0145, 0.09), 0.0035);
+        sl = max(sl, dot(vec2(abs(s.x), s.y), vec2(0.8, 0.6)) - 0.0158);
+        float cut = abs(fract(s.z * 210.0) - 0.5) - 0.24;
+        if (s.z < -0.045 && s.z > -0.082) sl += 0.0011 * smoothstep(0.1, -0.1, cut) * step(0.009, abs(s.x));
+        sl = max(sl, -box(s - vec3(0.011, 0.008, 0.012), vec3(0.007, 0.0065, 0.022), 0.001));
+        r = vec2(sl, 30.0);
+        float si = min(box(vec3(abs(s.x) - 0.0062, s.y - 0.0175, s.z + 0.079), vec3(0.0034, 0.0036, 0.004), 0.0006), box(s - vec3(0, 0.0172, 0.08), vec3(0.0018, 0.0036, 0.005), 0.0006));
+        r = pick(r, vec2(si, 30.0));
+        r = pick(r, vec2(min(length(vec3(abs(s.x) - 0.0062, s.y - 0.018, s.z + 0.0832)) - 0.0012, length(s - vec3(0, 0.0185, 0.0748)) - 0.0013), 35.0));
+        r = pick(r, vec2(tube(p - vec3(0, 0.002, 0.05), 0.0068, 0.046), 34.0));
+        float fr = box(p - vec3(0, -0.019, -0.002), vec3(0.0115, 0.0075, 0.08), 0.003);
+        vec3 g = p - vec3(0, -0.062, -0.052); g.yz = rot(-0.25) * g.yz;
+        fr = smin(fr, box(g, vec3(0.0125, 0.044, 0.0215), 0.0065), 0.008);
+        vec3 tg = p - vec3(0, -0.036, 0.0);
+        fr = min(fr, max(abs(box(tg, vec3(0.02, 0.0135, 0.022), 0.008)) - 0.0022, abs(p.x) - 0.0045));
+        fr = min(fr, box(tg - vec3(0, 0.002, -0.004), vec3(0.003, 0.011, 0.0025), 0.001));
+        r = pick(r, vec2(fr, 31.0));
+        r = pick(r, vec2(box(g - vec3(0, -0.047 - drop * 0.12, 0.0), vec3(0.0115, 0.006, 0.022), 0.003), 30.0));
+        r = pick(r, hands(p, vec3(0, -0.062, -0.052), vec3(0), 0.0));
+    } else if (id == 1) {
+        float pump = clamp(kick * 1.6, 0.0, 1.0) * (1.0 - clamp(kick * 1.6 - 1.0, 0.0, 1.0));
+        pump = 0.075 * smoothstep(0.0, 0.5, kick) * smoothstep(0.95, 0.6, kick);
+        float b = max(tube(p - vec3(0, 0.012, 0.24), 0.0118, 0.225), -tube(p - vec3(0, 0.012, 0.46), 0.0092, 0.05));
+        b = min(b, tube(p - vec3(0, -0.0125, 0.21), 0.0112, 0.17));
+        b = min(b, box(p - vec3(0, 0.0, 0.365), vec3(0.0085, 0.021, 0.009), 0.003));
+        b = min(b, box(p - vec3(0, 0.0255, 0.22), vec3(0.0032, 0.0018, 0.24), 0.0005) + 0.0009 * step(0.5, fract(p.z * 90.0)));
+        r = vec2(b, 30.0);
+        r = pick(r, vec2(length(p - vec3(0, 0.0305, 0.455)) - 0.0028, 35.0));
+        float re = box(p - vec3(0, -0.002, -0.045), vec3(0.0165, 0.0265, 0.085), 0.006);
+        re = max(re, -box(p - vec3(0.016, 0.006, -0.02), vec3(0.006, 0.0095, 0.034), 0.002));
+        r = pick(r, vec2(re, 34.0));
+        vec3 fq = p - vec3(0, -0.012, 0.2 - pump);
+        float fo = tube(fq, 0.0215, 0.062) - 0.003;
+        fo += 0.0016 * smoothstep(-0.2, 0.4, sin(fq.z * 420.0));
+        r = pick(r, vec2(fo * 0.8, 36.0));
+        vec3 g = p - vec3(0, -0.058, -0.115); g.yz = rot(-0.55) * g.yz;
+        float st = smin(box(g, vec3(0.0135, 0.042, 0.019), 0.011), cap(p, vec3(0, -0.02, -0.13), vec3(0, -0.055, -0.36), 0.021, 0.03), 0.02);
+        r = pick(r, vec2(st, 36.0));
+        vec3 tg = p - vec3(0, -0.04, -0.07);
+        r = pick(r, vec2(max(abs(box(tg, vec3(0.02, 0.0145, 0.024), 0.008)) - 0.002, abs(p.x) - 0.0045), 30.0));
+        r = pick(r, hands(p, vec3(0, -0.06, -0.115), vec3(0, -0.014 - drop * 0.05, 0.2 - pump - drop * 0.13), 1.0));
+    } else {
+        float re = box(p - vec3(0, 0.0, -0.02), vec3(0.0145, 0.0195, 0.1), 0.004);
+        re = min(re, box(p - vec3(0, -0.03, 0.0), vec3(0.0125, 0.0145, 0.07), 0.004));
+        re = max(re, -box(p - vec3(0.0145, 0.002, 0.0), vec3(0.004, 0.008, 0.028), 0.001));
+        r = vec2(re, 34.0);
+        vec3 hq = p - vec3(0, 0.0, 0.185);
+        float hg = max(box(hq, vec3(0.019, 0.021, 0.105), 0.003), dot(abs(hq.xy), vec2(0.707)) - 0.0235);
+        float slot = max(abs(fract(hq.z * 28.0) - 0.5) / 28.0 - 0.0105, abs(hq.y) - 0.0042);
+        hg = max(hg, -max(slot, 0.0125 - abs(hq.x)));
+        r = pick(r, vec2(hg, 31.0));
+        float rail = box(p - vec3(0, 0.0235, 0.08), vec3(0.0095, 0.0035, 0.2), 0.0008);
+        rail = max(rail, -(max(abs(fract(p.z * 95.0) - 0.5) / 95.0 - 0.0021, 0.0245 - p.y)));
+        float ba = max(tube(p - vec3(0, 0.0, 0.35), 0.0078, 0.075), -tube(p - vec3(0, 0, 0.425), 0.0045, 0.02));
+        ba = min(ba, max(tube(p - vec3(0, 0.0, 0.405), 0.0115, 0.024), -max(abs(fract(p.z * 80.0) - 0.5) / 80.0 - 0.0028, 0.006 - abs(p.x))));
+        r = pick(r, vec2(min(rail, ba), 30.0));
+        // A red-dot sight
+        vec3 o = p - vec3(0, 0.0505, 0.0);
+        float ring = max(abs(box(o, vec3(0.0175, 0.0165, 0.05), 0.006)) - 0.0021, abs(o.z) - 0.024);
+        ring = min(ring, box(p - vec3(0, 0.0295, 0.0), vec3(0.012, 0.005, 0.022), 0.002));
+        r = pick(r, vec2(ring, 31.0));
+        vec3 m = p - vec3(0, -0.085 - drop * 0.16, 0.035 + 0.35 * (p.y + 0.04 + drop * 0.16) * (p.y + 0.04 + drop * 0.16) * 6.0);
+        r = pick(r, vec2(box(m, vec3(0.0105, 0.05, 0.026), 0.004) * 0.8, 34.0));
+        vec3 g = p - vec3(0, -0.066, -0.085); g.yz = rot(-0.35) * g.yz;
+        float st = box(g, vec3(0.012, 0.04, 0.0185), 0.008);
+        st = min(st, cap(p, vec3(0, -0.006, -0.12), vec3(0, -0.008, -0.3), 0.0155, 0.0155));
+        st = min(st, box(p - vec3(0, -0.028, -0.3), vec3(0.0145, 0.045, 0.07), 0.01));
+        r = pick(r, vec2(st, 31.0));
+        vec3 tg = p - vec3(0, -0.053, -0.042);
+        r = pick(r, vec2(max(abs(box(tg, vec3(0.02, 0.0125, 0.024), 0.006)) - 0.002, abs(p.x) - 0.004), 30.0));
+        r = pick(r, hands(p, vec3(0, -0.066, -0.085), vec3(-drop * 0.02, -0.002 - drop * 0.1, 0.18 - drop * 0.12), 1.0));
+    }
+    return r;
+}
+vec3 gunSpace(vec3 p) {
+    float ads = gunA.w, load = sin(clamp(gunA.z, 0.0, 1.0) * 3.14159);
+    int id = int(gunA.x + 0.5);
+    float eye = id == 0 ? 0.0215 : id == 1 ? 0.0345 : 0.0505;
+    vec3 hip = id == 0 ? vec3(0.085, -0.082, 0.27) : id == 1 ? vec3(0.095, -0.095, 0.2) : vec3(0.095, -0.098, 0.21);
+    vec3 aim = vec3(0.0, -eye, id == 0 ? 0.29 : 0.235);
+    vec3 at = mix(hip, aim, ads) + vec3(gunB.x, gunB.y, 0.0);
+    at.z -= gunA.y * 0.045; at.y -= load * 0.05 + gunB.w * 0.3;
+    p -= at;
+    p.xz = rot(mix(-0.055, 0.0, ads)) * p.xz;
+    p.yz = rot(gunA.y * mix(0.14, 0.05, ads) - load * 0.3 - gunB.w * 0.9) * p.yz;
+    p.xy = rot(mix(0.05, 0.0, ads) + load * 0.42) * p.xy;
+    return p;
+}
+"
+
+pub const SCENE_LIGHT: str = r"
+struct Surf { vec3 base; float rough, metal, ao; vec3 n, glow; float skin; };
+float shade3(vec3 p, vec3 q, int self, bool people) {
+    vec3 d = q - p; float len = length(d); d /= len;
+    float res = 1.0, t = 0.05;
+    for (int i = 0; i < 14; i++) {
+        vec3 s = p + d * t;
+        float h = field(s.xy) - 0.055 * rib(s.xy);
+        res = min(res, 0.5 + 0.5 * h * 14.0 / t);
+        if (res < 0.02) return 0.0;
+        t += clamp(h, 0.04, 0.6);
+        if (t > len - 0.14) break;
+    }
+    res = smoothstep(0.0, 1.0, res);
+    if (people) for (int i = 0; i < int(counts.y); i++) {
+        int k = int(entA[i].w + 0.5);
+        if (i == self || k > 14 || k == 10 || k == 11) continue;
+        if (res < 0.02) return 0.0;
+        vec4 b = ball(i);
+        float r = k < 10 ? b.w * 0.42 : b.w * 0.62;
+        float sq = k < 10 ? mix(0.42, 1.6, entB[i].w) : 1.0;
+        vec3 o = (b.xyz - p) * vec3(1, 1, sq), dd = d * vec3(1, 1, sq);
+        float h = clamp(dot(o, dd) / dot(dd, dd), 0.0, len);
+        float m = length(o - dd * h);
+        res *= mix(1.0, smoothstep(r * 0.55, r * (1.15 + 0.35 * h), m), smoothstep(0.02, 0.12, h));
+    }
+    return res;
+}
+vec3 lit(vec3 p, vec3 v, Surf s, int self) {
+    vec3 f0 = mix(vec3(0.04), s.base, s.metal), dif = s.base * (1.0 - s.metal);
+    vec2 lm = textureLod(lightTex, p.xy / 32.0, 0.0).rg;
+    vec3 around = WARM * vec3(1.0, 1.12, 1.35) * lm.g * 0.42 + vec3(0.006, 0.009, 0.015);
+    float up = 0.72 + 0.28 * s.n.z;
+    vec3 sum = dif * around * s.ao * up;
+    float nv = max(dot(s.n, v), 0.03);
+    vec3 fr = f0 + (max(vec3(1.0 - s.rough), f0) - f0) * pow(1.0 - nv, 5.0);
+    vec3 rl = reflect(-v, s.n);
+    sum += fr * around * s.ao * (0.55 + 0.75 * smoothstep(-0.4, 0.8, rl.z)) * (1.0 - 0.5 * s.rough) * 1.5;
+    for (int i = 0; i < int(counts.x); i++) {
+        vec3 l = lightP[i].xyz - p;
+        float d2 = dot(l, l), reach = lightP[i].w;
+        float win = clamp(1.0 - d2 * d2 / (reach * reach * reach * reach), 0.0, 1.0);
+        // Too faint to notice, so not worth a shadow; the gun's own light does not fall on the gun.
+        if (win <= 0.0 || win * win * lightC[i].r < 0.02 * (d2 + 0.06) || (self == -2 && lightC[i].w > 1.5)) continue;
+        l /= sqrt(d2);
+        float nl = dot(s.n, l), soft = s.skin * 0.35;
+        float wrap = clamp((nl + soft) / ((1.0 + soft) * (1.0 + soft)), 0.0, 1.0);
+        if (wrap <= 0.0) continue;
+        float sh = lightC[i].w > 1.5 ? beam(l) : lightC[i].w > 0.5 ? shade3(p + s.n * 0.02, lightP[i].xyz, self, i < 6) : 1.0;
+        if (sh <= 0.0) continue;
+        vec3 h = normalize(l + v);
+        float nh = max(dot(s.n, h), 0.0), a = s.rough * s.rough, a2 = a * a;
+        float D = a2 / (3.14159 * pow(nh * nh * (a2 - 1.0) + 1.0, 2.0));
+        float k = (s.rough + 1.0) * (s.rough + 1.0) / 8.0, n0 = max(nl, 0.0);
+        float G = 0.25 / ((nv * (1.0 - k) + k) * (n0 * (1.0 - k) + k));
+        vec3 F = f0 + (1.0 - f0) * pow(1.0 - max(dot(h, v), 0.0), 5.0);
+        vec3 bleed = mix(vec3(1.0), vec3(1.0, 0.35, 0.22), s.skin * (1.0 - n0) * 0.8);
+        vec3 e = lightC[i].rgb * win * win / (d2 + (lightC[i].w > 1.5 ? 1.2 : 0.06)) * sh;
+        sum += e * (dif * bleed * wrap * 0.3183 + min(D * G, 40.0) * F * n0) * mix(1.0, s.ao, 0.5);
+    }
+    return sum + s.glow;
+}
+Surf stoneSurf(vec3 p, float kind, float t, vec3 rd) {
+    Surf s;
+    vec3 n = stoneNormal(p);
+    vec3 q = vec3(stoneUv(p, kind), layerAt(p, kind));
+    float lod = clamp(log2(t * 1.1) + 0.6 * log2(1.0 / max(0.15, -dot(rd, n))), 0.0, 7.0);
+    vec4 a = textureLod(matA, q, lod), b = textureLod(matB, q, lod);
+    s.base = pow(a.rgb, vec3(2.2)); s.rough = a.a; s.metal = 0.0; s.ao = b.a; s.glow = vec3(0); s.skin = 0.0;
+    vec3 tx, ty = vec3(0, 0, 1);
+    if (kind > 0.5) { tx = vec3(1, 0, 0); ty = vec3(0, 1, 0); }
+    else { vec2 g = wallDir(p.xy); tx = abs(g.x) > abs(g.y) ? vec3(0, 1, 0) : vec3(1, 0, 0); }
+    vec2 sl = (b.gb * 2.0 - 1.0) / 3.2;
+    s.n = normalize(n - (tx * sl.x + ty * sl.y) * 11.0);
+    // Grain too fine for the painted texture, only where the eye could see it.
+    float close = smoothstep(5.0, 0.4, t);
+    if (close > 0.0) {
+        vec3 q1 = p * 95.0, q2 = p * 230.0; float a0 = noise3(q1), b0 = noise3(q2);
+        vec3 gr = (vec3(noise3(q1 + vec3(0.5, 0, 0)), noise3(q1 + vec3(0, 0.5, 0)), noise3(q1 + vec3(0, 0, 0.5))) - a0) * 0.55
+                + (vec3(noise3(q2 + vec3(0.5, 0, 0)), noise3(q2 + vec3(0, 0.5, 0)), noise3(q2 + vec3(0, 0, 0.5))) - b0) * 0.4;
+        s.n = normalize(s.n - gr * close); s.base *= mix(1.0, 0.55 + 0.5 * a0 + 0.4 * b0, close);
+    }
+    // Damp, moss and grime gather where they really would: low down and in patches.
+    float damp = fbm3(p * vec3(1.1, 1.1, 1.6) + 11.0), spots = noise3(p * 9.0);
+    if (kind < 0.5) {
+        float grime = smoothstep(0.5, 0.0, p.z) * 0.6 + smoothstep(0.95, 1.2, p.z) * 0.35;
+        s.base *= 1.0 - 0.7 * grime * smoothstep(0.25, 0.6, damp + spots * 0.15);
+        float moss = smoothstep(0.52, 0.66, damp + 0.18 * (1.0 - b.r) + 0.1 * (0.6 - p.z));
+        s.base = mix(s.base, vec3(0.035, 0.06, 0.018) * (0.6 + spots), moss * 0.85);
+        s.rough = mix(s.rough, 0.95, moss);
+        float wet = smoothstep(0.62, 0.72, fbm3(vec3(p.xy * 1.7, p.z * 0.35)));
+        s.rough = mix(s.rough, 0.28, wet * (1.0 - moss)); s.base *= 1.0 - 0.45 * wet;
+    } else if (kind < 1.5) {
+        float pool = smoothstep(0.49, 0.545, fbm3(vec3(p.xy * 0.62, 2.0)) + (0.5 - b.r) * 0.2);
+        s.base *= mix(1.0, 0.3, pool); s.rough = mix(s.rough, 0.045, pool);
+        s.n = normalize(mix(s.n, vec3(0, 0, 1), pool * 0.97)); s.ao = mix(s.ao, 1.0, pool);
+        float edge = field(p.xy); s.base *= 0.55 + 0.45 * smoothstep(0.0, 0.35, edge);
+    } else s.base *= 0.7 + 0.5 * damp;
+    for (int i = 0; i < int(counts.z); i++) {
+        vec4 d = decals[i]; vec3 o = p - d.xyz; float r = abs(d.w), l = length(o);
+        if (l > r * 1.5) continue;
+        if (d.w > 0.0) {
+            float e = l / r + (fbm3(p * 7.0 + d.x) - 0.5) * 1.25;
+            float m = smoothstep(0.95, 0.72, e);
+            s.base = mix(s.base, vec3(0.075, 0.003, 0.002), m); s.rough = mix(s.rough, 0.12, m);
+            s.n = normalize(mix(s.n, n, m * 0.7));
+        } else {
+            s.base *= mix(1.0, 0.08, smoothstep(r, r * 0.35, l));
+            s.n = normalize(s.n + normalize(o + 1e-4) * 0.7 * smoothstep(r, r * 0.5, l) * smoothstep(r * 0.15, r * 0.5, l));
+        }
+    }
+    // Light cannot reach far into corners.
+    float ao = 1.0;
+    for (int i = 1; i <= 4; i++) { float h = 0.07 * float(i * i) * 0.45; ao -= max(0.0, h - stone(p + n * h).x) * 2.0 / float(i); }
+    for (int i = 0; i < int(counts.y); i++) {
+        if (entA[i].w > 14.5 && entA[i].w < 15.5) continue;
+        vec4 e = ball(i); vec3 o = vec3(entA[i].xy, 0.12 * entC[i].z) - p; float l = length(o), r = e.w * (entB[i].w > 0.5 ? 0.5 : 0.36);
+        ao *= 1.0 - 0.75 * clamp(dot(n, o / l) * 0.5 + 0.5, 0.0, 1.0) * r * r / max(l * l, r * r);
+    }
+    s.ao *= clamp(ao, 0.05, 1.0);
+    return s;
+}
+vec3 skinNoise(vec3 p, float f) { return vec3(fbm3(p * f), fbm3(p * f + 9.0), fbm3(p * f + 21.0)); }
+Surf entitySurf(vec3 p, int i, out float mat) {
+    Surf s; vec3 lp, tmp; vec2 e = vec2(0.0018, -0.0018);
+    mat = entity(p, i, lp).y;
+    s.n = normalize(e.xyy * entity(p + e.xyy, i, tmp).x + e.yyx * entity(p + e.yyx, i, tmp).x + e.yxy * entity(p + e.yxy, i, tmp).x + e.xxx * entity(p + e.xxx, i, tmp).x);
+    int kind = int(entA[i].w + 0.5);
+    float seed = entC[i].y;
+    s.metal = 0.0; s.ao = 1.0; s.glow = vec3(0); s.skin = 0.0; s.rough = 0.6;
+    float a = fbm3(lp * 13.0 + seed * 7.0), f = fbm3(lp * 60.0), g = noise3(lp * 170.0);
+    float bump = 0.0;
+    if (mat < 1.5) {
+        vec3 c0 = kind == 0 ? vec3(0.27, 0.27, 0.19) : kind == 1 ? vec3(0.25, 0.075, 0.04) : kind == 2 ? vec3(0.17, 0.14, 0.15) : vec3(0.075, 0.03, 0.028);
+        vec3 c1 = kind == 0 ? vec3(0.13, 0.055, 0.06) : kind == 1 ? vec3(0.07, 0.02, 0.018) : kind == 2 ? vec3(0.09, 0.035, 0.045) : vec3(0.02, 0.012, 0.014);
+        s.base = mix(c0, c1, smoothstep(0.35, 0.68, a)) * (0.65 + 0.7 * f);
+        float vein = 1.0 - abs(2.0 * fbm3(lp * 16.0 + 31.0) - 1.0);
+        s.base = mix(s.base, c1 * 0.7, smoothstep(0.9, 0.98, vein) * 0.8);
+        float gore = smoothstep(0.55, 0.7, fbm3(lp * 8.0 + 50.0 + seed) + 0.25 * smoothstep(0.35, 0.0, abs(lp.z - 0.88)) + 0.3 * entB[i].w);
+        s.base = mix(s.base, vec3(0.13, 0.006, 0.004), gore * 0.9);
+        float fold = noise3(lp * vec3(26.0, 26.0, 75.0) + a * 3.0); s.base *= 0.5 + 0.75 * fold; s.base *= 0.75 + 0.4 * g;
+        s.rough = mix(0.5, 0.2, gore) - 0.12 * a; s.skin = 0.8; bump = 1.25;
+        if (kind == 3) { float cr = smoothstep(0.955, 0.995, vein) * smoothstep(0.46, 0.62, fbm3(lp * 5.0 + 3.0)); s.glow = vec3(3.0, 0.42, 0.04) * cr * (1.0 - entB[i].w) * (0.7 + 0.3 * sin(T * 4.0)); }
+    } else if (mat < 2.5) { s.base = mix(vec3(0.42, 0.34, 0.22), vec3(0.13, 0.08, 0.045), a) * (0.7 + 0.6 * f); s.rough = 0.38; bump = 0.4;
+    } else if (mat < 3.5) { vec3 c = kind == 0 ? vec3(1.0, 0.09, 0.03) : kind == 2 ? vec3(0.35, 1.0, 0.18) : vec3(1.0, 0.5, 0.06); s.base = vec3(0.02); s.rough = 0.08; float iris = smoothstep(0.35, 0.8, dot(s.n.xy, vec2(cos(entB[i].x), sin(entB[i].x)))); s.glow = c * c * (0.25 + 3.2 * iris) * (1.0 - entB[i].w);
+    } else if (mat < 5.5) { float rust = smoothstep(0.42, 0.66, a); s.base = mix(vec3(0.20, 0.195, 0.19), vec3(0.16, 0.065, 0.028), rust) * (0.6 + 0.7 * f); s.metal = 1.0 - rust * 0.8; s.rough = mix(0.36, 0.85, rust); bump = 0.7;
+    } else if (mat < 6.5) { s.base = vec3(0.78, 0.52, 0.2) * (0.75 + 0.4 * f); s.metal = 1.0; s.rough = 0.26; bump = 0.15;
+    } else if (mat < 8.5) { float gr = fbm3(lp * vec3(38.0, 38.0, 3.5)); s.base = mix(vec3(0.15, 0.075, 0.032), vec3(0.05, 0.026, 0.013), gr) * (0.6 + 0.8 * f); s.rough = 0.72; bump = 0.8;
+        if (kind == 14 && abs(lp.z - 0.26) < 0.055 && lp.x > 0.0) { float m = smoothstep(0.5, 0.42, a); s.base = mix(s.base, vec3(0.42, 0.035, 0.02), m * 0.85); }
+    } else if (mat < 9.5) { s.base = vec3(0.12, 0.115, 0.125) * (0.55 + 0.9 * f); s.rough = 0.6; bump = 1.0;
+        if (kind == 13) { float l = length(lp.xy), k = smoothstep(0.02, 0.0, abs(l - 0.3)) * step(0.07, lp.z) * step(lp.z, 0.12); s.glow = (counts.w > 0.5 ? vec3(0.15, 0.9, 2.6) : vec3(1.3, 0.05, 0.02)) * k * 1.6; }
+    } else if (mat < 20.5) { s.base = vec3(0.58, 0.57, 0.53) * (0.75 + 0.35 * f) * (1.0 - 0.5 * smoothstep(0.55, 0.7, a)); s.rough = 0.42; bump = 0.25;
+    } else if (mat < 21.5) { s.base = vec3(0.6, 0.02, 0.015); s.rough = 0.35; s.glow = vec3(0.55, 0.012, 0.01);
+    } else if (mat < 22.5) { s.base = vec3(0.24, 0.05, 0.03) * (0.7 + 0.6 * f); s.rough = 0.8; bump = 0.4;
+    } else if (mat < 23.5) { s.base = vec3(0.075, 0.085, 0.045) * (0.7 + 0.6 * f); s.rough = 0.55; s.metal = 0.3; bump = 0.3;
+    } else if (mat < 24.5) { s.base = vec3(0.45, 0.03, 0.02); s.rough = 0.4;
+    } else { s.base = vec3(0.5, 0.02, 0.02); s.rough = 0.05; float inner = fbm3(lp * 30.0 + T * 0.4); s.glow = vec3(1.7, 0.03, 0.02) * (0.25 + 1.6 * inner * inner) * (1.1 + 0.4 * sin(T * 3.0)); }
+    if (bump > 0.0) {
+        vec3 q = lp * vec3(46.0, 46.0, 70.0); float n0 = fbm3(q); vec2 d = vec2(0.09, 0);
+        vec3 gr = vec3(fbm3(q + d.xyy), fbm3(q + d.yxy), fbm3(q + d.yyx)) - n0;
+        gr.xy = rot(entB[i].x) * gr.xy;
+        s.n = normalize(s.n - gr * 2.6 * bump);
+    }
+    s.ao = clamp(0.35 + entity(p + s.n * 0.07, i, tmp).x * 9.5, 0.2, 1.0);
+    if (kind < 10) { s.base = mix(s.base, vec3(0.9, 0.25, 0.15), entC[i].x * 0.6); s.glow += vec3(0.5, 0.06, 0.03) * entC[i].x; }
+    return s;
+}
+Surf gunSurf(vec3 p, vec3 q, float mat) {
+    Surf s; vec2 e = vec2(0.0005, -0.0005);
+    s.n = normalize(e.xyy * gun(gunSpace(p + e.xyy)).x + e.yyx * gun(gunSpace(p + e.yyx)).x + e.yxy * gun(gunSpace(p + e.yxy)).x + e.xxx * gun(gunSpace(p + e.xxx)).x);
+    float f = fbm3(q * 90.0), w = fbm3(q * vec3(300.0, 300.0, 40.0)), g = noise3(q * 900.0);
+    s.metal = 0.0; s.glow = vec3(0); s.skin = 0.0; s.rough = 0.5; float bump = 0.0;
+    if (mat < 30.5) { s.base = mix(vec3(0.052, 0.054, 0.06), vec3(0.30, 0.29, 0.28), smoothstep(0.66, 0.8, w) * 0.55); s.metal = 1.0; s.rough = 0.3 + 0.18 * f; bump = 0.05; }
+    else if (mat < 31.5) { s.base = vec3(0.022, 0.022, 0.024) * (0.8 + 0.4 * f); s.rough = 0.55 + 0.1 * g; bump = 0.22; }
+    else if (mat < 32.5) { s.base = mix(vec3(0.045, 0.032, 0.024), vec3(0.085, 0.06, 0.042), f); s.rough = 0.62; bump = 0.5; }
+    else if (mat < 33.5) { float th = sin(q.x * 1500.0 + q.y * 900.0) * sin(q.z * 1500.0 - q.y * 700.0); s.base = vec3(0.05, 0.054, 0.045) * (0.75 + 0.22 * th + 0.4 * f); s.rough = 0.9; bump = 0.7; }
+    else if (mat < 34.5) { s.base = mix(vec3(0.09, 0.092, 0.1), vec3(0.34, 0.33, 0.31), smoothstep(0.64, 0.8, w) * 0.5); s.metal = 1.0; s.rough = 0.34 + 0.15 * f; bump = 0.05; }
+    else if (mat < 35.5) { s.base = vec3(0.1, 0.5, 0.1); s.glow = vec3(0.12, 1.5, 0.25); }
+    else { float gr = fbm3(q * vec3(120.0, 120.0, 14.0)); s.base = mix(vec3(0.19, 0.085, 0.03), vec3(0.065, 0.028, 0.012), gr); s.rough = 0.38; bump = 0.15; }
+    if (bump > 0.0) { vec3 k = q * 420.0; float n0 = noise3(k); s.n = normalize(s.n - (vec3(noise3(k + vec3(0.4, 0, 0)), noise3(k + vec3(0, 0.4, 0)), noise3(k + vec3(0, 0, 0.4))) - n0) * bump * 1.3); }
+    s.ao = clamp(0.3 + gun(gunSpace(p + s.n * 0.012)).x * 60.0, 0.25, 1.0);
+    return s;
+}
+"
+
+pub const SCENE_MAIN: str = r"
+// Fire, magic and glowing air, which add light without being solid.
+vec3 flame(vec3 ro, vec3 rd, float far, vec3 c, float size, float seed) {
+    float xy = dot(rd.xy, rd.xy);
+    float t = dot(c.xy - ro.xy, rd.xy) / max(xy, 1e-4);
+    if (t < 0.02 || t > far) return vec3(0);
+    vec3 h = ro + rd * t - c;
+    float v = h.z / size;
+    if (v < -0.6 || v > 1.9) return vec3(0);
+    float u = (h.x * rd.y - h.y * rd.x) / sqrt(xy) / size;
+    float n = noise3(vec3(u * 3.6, v * 2.6 - T * 4.6, seed + T * 0.5)) - 0.5;
+    float m = noise3(vec3(u * 8.0, v * 6.0 - T * 8.0, seed + 5.0)) - 0.5;
+    float x = u + (n * 0.62 + m * 0.26) * smoothstep(-0.1, 1.2, v);
+    float w = 0.27 * smoothstep(-0.22, 0.12, v) * (1.0 - smoothstep(0.05, 1.25 + n * 0.7, v));
+    float body = smoothstep(w, w * 0.15, abs(x)) * step(0.005, w);
+    float core = smoothstep(w * 0.55, 0.0, abs(x)) * smoothstep(0.95, 0.1, v);
+    vec3 col = mix(vec3(5.5, 0.95, 0.06), vec3(24.0, 11.0, 2.4), core) * body * (1.25 - 0.55 * v);
+    float glow = 0.045 / (u * u + (v - 0.35) * (v - 0.35) * 0.55 + 0.09);
+    return col + WARM * glow * 0.3;
+}
+vec3 orb(vec3 ro, vec3 rd, float far, vec3 c, float r, float seed) {
+    float t = dot(c - ro, rd);
+    if (t < 0.02 || t - r > far) return vec3(0);
+    vec3 h = ro + rd * t - c; float d = length(h) / r;
+    if (d > 4.0) return vec3(0);
+    float n = fbm3(h / r * 1.9 + vec3(0, 0, -T * 3.4) + seed);
+    float k = smoothstep(1.05, 0.15, d + (n - 0.45) * 1.15);
+    return mix(vec3(2.6, 0.38, 0.03), vec3(9.0, 4.6, 1.3), k * k) * k + WARM * 0.07 / (d * d + 0.12);
+}
+vec4 blast(vec3 ro, vec3 rd, float far, vec3 c, float age) {
+    float r = 0.35 + 1.15 * (1.0 - exp(-age * 7.0));
+    vec3 o = ro - c; float m = dot(o, rd), k = m * m - dot(o, o) + r * r;
+    if (k < 0.0) return vec4(0);
+    k = sqrt(k); float a = max(-m - k, 0.02), b = min(-m + k, far);
+    if (b <= a) return vec4(0);
+    float st = (b - a) / 14.0, alpha = 0.0; vec3 sum = vec3(0);
+    float hot = max(0.0, 1.0 - age * 1.5);
+    for (int i = 0; i < 14; i++) {
+        vec3 p = ro + rd * (a + st * (float(i) + jitter(gl_FragCoord.xy))) - c;
+        float d = length(p) / r, n = fbm3(p * 2.7 + vec3(0, 0, -age * 2.2));
+        float den = smoothstep(0.0, 0.35, n * 1.45 - d * 0.82 - age * 0.22) * 9.0;
+        float al = (1.0 - exp(-den * st)) * (1.0 - alpha);
+        float heat = clamp((n * 1.6 - d * 0.8) * 1.7, 0.0, 1.0) * hot;
+        sum += al * (mix(vec3(0.028, 0.022, 0.02), vec3(2.8, 0.45, 0.04), smoothstep(0.1, 0.5, heat)) + vec3(9.0, 4.4, 1.2) * smoothstep(0.5, 1.0, heat));
+        alpha += al;
+    }
+    return vec4(sum, alpha * clamp(2.4 - age * 1.9, 0.0, 1.0));
+}
+vec3 vortex(vec3 ro, vec3 rd, float far, vec3 c) {
+    float xy = dot(rd.xy, rd.xy), t0 = dot(c.xy - ro.xy, rd.xy) / max(xy, 1e-4), half_ = 0.34 / sqrt(max(xy, 1e-4));
+    float a = max(t0 - half_, 0.02), b = min(t0 + half_, far); if (b <= a) return vec3(0);
+    vec3 sum = vec3(0); float st = (b - a) / 12.0;
+    for (int i = 0; i < 12; i++) {
+        vec3 p = ro + rd * (a + st * (float(i) + jitter(gl_FragCoord.xy))) - c;
+        float l = length(p.xy); if (p.z < 0.08 || p.z > 1.5) continue;
+        vec2 q = rot(p.z * 5.0 - T * 2.6 + 3.0 / (l + 0.18)) * p.xy;
+        float n = fbm3(vec3(q * 6.5, p.z * 2.6 - T * 1.5));
+        float ring = smoothstep(0.32, 0.12, l) * smoothstep(1.5, 0.35, p.z);
+        sum += (vec3(0.12, 0.65, 2.4) * smoothstep(0.42, 0.72, n) * 5.5 + vec3(0.5, 1.5, 3.0) * smoothstep(0.08, 0.0, l) * 1.6) * ring * st;
+    }
+    return sum * 2.6;
+}
+vec3 fires(vec3 ro, vec3 rd, inout vec3 c, float far) {
+    vec3 sum = vec3(0);
+    for (int i = 0; i < int(counts.y); i++) {
+        int k = int(entA[i].w + 0.5); vec3 p = entA[i].xyz;
+        if (k == 15) sum += flame(ro, rd, far, p + vec3(cos(entB[i].x), sin(entB[i].x), 0) * 0.018 + vec3(0, 0, 0.075), 0.2, entC[i].y * 40.0);
+        else if (k == 17) sum += orb(ro, rd, far, p, 0.13, entC[i].y * 40.0);
+        else if (k == 18) { vec4 b = blast(ro, rd, far, p, entB[i].y); c = mix(c, vec3(0), b.a) + b.rgb * (b.a > 0.0 ? min(1.0, 2.4 - entB[i].y * 1.9) : 0.0); }
+        else if (k == 13 && counts.w > 0.5) sum += vortex(ro, rd, far, p);
+    }
+    return sum;
+}
+void main() {
+    T = cam.w;
+    vec2 px = gl_FragCoord.xy + hash2(vec2(screen.z, 3.0)) - 0.5;
+    vec2 q = (px * 2.0 - screen.xy) / screen.y;
+    float cy = cos(look.x), sy = sin(look.x), cp = cos(look.y), sp = sin(look.y);
+    vec3 F = vec3(cy * cp, sy * cp, sp), R = vec3(-sy, cy, 0), U = vec3(-cy * sp, -sy * sp, cp);
+    AIM = F;
+    q = rot(look.z) * q;
+    vec3 ro = cam.xyz, rd = normalize(F * look.w + R * q.x + U * q.y);
+    // The gun is drawn first, through its own lens, because it hides whatever is behind it.
+    vec3 gd = normalize(vec3(q, 1.75));
+    float gt = 0.05; bool held = false; vec2 gh = vec2(0);
+    vec3 gc = vec3(0.05 * (1.0 - gunA.w), -0.1, 0.27); float gm = dot(gc, gd);
+    if (length(gc - gd * gm) < 0.34) for (int i = 0; i < 80; i++) {
+        gh = gun(gunSpace(gd * gt));
+        if (gh.x < 0.00035) { held = true; break; }
+        gt += gh.x * 0.85; if (gt > 0.95) break;
+    }
+    if (held) {
+        vec3 p = gd * gt; Surf s = gunSurf(p, gunSpace(p), gh.y);
+        vec3 v = -(R * gd.x + U * gd.y + F * gd.z);
+        s.n = normalize(R * s.n.x + U * s.n.y + F * s.n.z);
+        vec3 c = lit(ro + (F * 0.25 - v * 0.0) + vec3(0, 0, -0.08), v, s, -2);
+        color = vec4(min(c, vec3(60.0)), -1.0);
+        return;
+    }
+    float kind; float t = traceStone(ro, rd, 40.0, kind);
+    int id; float te = hitEntities(ro, rd, t, id);
+    vec3 c; Surf s; vec3 p;
+    if (id >= 0) { t = te; p = ro + rd * t; float m; s = entitySurf(p, id, m); c = lit(p, -rd, s, id); }
+    else {
+        p = ro + rd * t; s = stoneSurf(p, kind, t, rd); c = lit(p, -rd, s, -1);
+        if (screen.w > 0.5 && kind > 0.5 && kind < 1.5 && s.rough < 0.35) {
+            vec3 r = reflect(rd, normalize(s.n + (vec3(noise3(vec3(p.xy * 26.0, T * 0.6)), noise3(vec3(p.yx * 26.0, T * 0.6)), 0.5) - 0.5) * 0.025));
+            float f = 0.03 + 0.97 * pow(1.0 - max(dot(s.n, -rd), 0.0), 5.0);
+            float tr = coarse(p + vec3(0, 0, 0.01), r, 14.0); int rid = -1; float tr2 = tr;
+            // Seen from above a puddle shows only lights; bodies appear at a shallower angle.
+            if (f > 0.05) tr2 = hitEntities(p + vec3(0, 0, 0.01), r, tr, rid);
+            vec3 h = p + r * min(tr, tr2); vec2 lm = textureLod(lightTex, h.xy / 32.0, 0.0).rg;
+            vec3 rc = WARM * (lm.r * 0.55 + lm.g * 0.8) * (rid >= 0 ? vec3(0.05, 0.03, 0.025) : vec3(0.15, 0.135, 0.12));
+            rc += fires(p, r, rc, min(tr, tr2));
+            c += rc * f * smoothstep(0.35, 0.06, s.rough);
+        }
+    }
+    c += fires(ro, rd, c, t);
+    // Dusty air catches the light; mist lies along the floor.
+    float far = min(t, 16.0), st = far / 10.0, tr = 1.0; vec3 fog = vec3(0);
+    for (int i = 0; i < 10; i++) {
+        vec3 f = ro + rd * st * (float(i) + jitter(gl_FragCoord.xy));
+        float den = 0.028 + 0.17 * exp(-f.z * 7.0) * smoothstep(0.3, 0.75, noise3(vec3(f.xy * 1.5 + T * 0.09, f.z * 3.0 - T * 0.05)));
+        vec2 lm = textureLod(lightTex, f.xy / 32.0, 0.0).rg;
+        vec3 l = WARM * (lm.r * 0.55 + lm.g * 0.7) + vec3(0.010, 0.013, 0.02);
+        for (int j = 6; j < int(counts.x); j++) { vec3 o = lightP[j].xyz - f; float d2 = dot(o, o); l += lightC[j].rgb * (lightC[j].w > 1.5 ? 0.24 * beam(o / sqrt(d2)) : 1.0) * 0.09 / (d2 + 0.12) * smoothstep(lightP[j].w, 0.0, sqrt(d2)); }
+        float a = exp(-den * st); fog += tr * (1.0 - a) * l * 0.8; tr *= a;
+    }
+    c = c * tr + fog;
+    // Through the red-dot sight
+    if (int(gunA.x + 0.5) == 2 && gunA.w > 0.7) c = mix(c, vec3(16.0, 0.05, 0.02), smoothstep(0.009, 0.005, length(q - vec2(gunB.x, gunB.y) * 6.0)) * clamp((gunA.w - 0.7) * 3.4, 0.0, 1.0));
+    if (gunB.z > 0.0) {
+        vec2 m = q - mix(vec2(0.42, -0.36), vec2(0.0, -0.06), gunA.w); float l = length(m), a = atan(m.y, m.x);
+        float star = 0.5 + 0.5 * pow(abs(cos(a * 2.5 + screen.z)), 3.0) + 0.3 * hash1(vec2(floor(a * 6.0), screen.z));
+        c += (vec3(14.0, 7.5, 2.4) * smoothstep(0.23 * star, 0.0, l) + vec3(1.2, 0.5, 0.14) * 0.02 / (l * l + 0.02)) * gunB.z;
+    }
+    if (any(isnan(c)) || any(isinf(c))) c = vec3(0);
+    color = vec4(min(c, vec3(60.0)), t);
+}"

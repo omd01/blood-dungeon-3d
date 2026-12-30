@@ -1,0 +1,531 @@
+/// Draws the game: gathers what is near the player, hands it to the graphics card, and adds text.
+namespace dungeon3d
+
+@derive(Copy)
+struct Programs { scene: u32, smooth: u32, copy: u32, bits: u32, film: u32, text: u32 }
+
+const COPY_FS: str = r"
+in vec2 uv;
+out vec4 color;
+uniform sampler2D scene;
+void main() { color = textureLod(scene, uv, 0.0); }"
+
+pub const PLAIN: u64 = 0
+pub const FANCY: u64 = 1
+const RGBA16F: i32 = 0x881A
+const RGBA32F: i32 = 0x8814
+const ATLAS: i32 = 2048
+
+/// Choices from the settings screen that change the picture.
+@derive(Copy)
+pub struct Look { fov: f32 = 74.0, bright: f32 = 1.0, quality: u64 = 0 }
+
+pub struct Gfx {
+    api: Api
+    p: Programs
+    mat_a: u32
+    mat_b: u32
+    field: u32 = 0
+    light: u32 = 0
+    font: u32 = 0
+    widths: Vec<f32>
+    now: Target
+    old: [Target; 2]
+    comp: Target
+    mesh: Mesh
+    w: i32
+    h: i32
+    /// How large the 3D picture is compared to the window.
+    scale: f32
+    frame: u64 = 0
+    fresh: u64 = 0
+    /// Average milliseconds per frame, and frames since the size last changed.
+    cost: f32 = 8.0
+    settled: u64 = 0
+    stamp: u64 = 0
+    lamp: Vec<f32>
+    cam_was: [f32; 4] = [0.0; 4]
+    look_was: [f32; 4] = [0.0; 4]
+    sway: Spot = Spot { x: 0.0, y: 0.0 }
+    angle_was: f32 = 0.0
+    pitch_was: f32 = 0.0
+    fade: f32 = 1.0
+    ink: Vec<f32>
+}
+
+/// Compiles the programs and paints the stone. The first start on a computer takes some ten seconds;
+/// after that the driver remembers the result.
+pub fn new_gfx(win: Window, w: i32, h: i32) -> Gfx needs { Win32, GlCore, GlCall, Gdi, std.Unsafe } fails { GlError } {
+    let api = load_api()
+    // With an old driver these are missing, and calling them would crash.
+    if api.tex3 == 0 || api.objects.attach_layer == 0 || api.state.vec4 == 0 { fail GlError { what: "OpenGL is too old" } }
+    let full = [GLSL_HEAD, FULL_VS]
+    let blank = Target { tex: 0, frame: 0, w: 0, h: 0 }
+    let text = api.program([GLSL_HEAD, TEXT_VS], [GLSL_HEAD, TEXT_FS])?
+    let v = Gfx {
+        api, p: Programs { scene: 0, smooth: 0, copy: 0, bits: 0, film: 0, text }, mat_a: 0, mat_b: 0, widths: [],
+        now: blank, old: [blank, blank], comp: blank, mesh: api.mesh(), w, h, scale: 0.7, lamp: [], ink: [],
+    }
+    v.load_font(win.dc)
+    // Something to read while the rest compiles.
+    GlCore.viewport(0, 0, w, h)
+    v.box(0.0, 0.0, v.wide(), 1080.0, 0x080605, 1.0)
+    v.text(FANCY, 0.5, v.wide() * 0.5, 440.0, 110.0, "Blood Dungeon", 0xC01A12, 1.0)
+    v.text(PLAIN, 0.5, v.wide() * 0.5, 600.0, 28.0, "Lighting the torches. The first start takes a little longer.", 0xB8AC9C, 1.0)
+    v.flush_text()
+    let _ = Win32.swap(win.dc)
+    v.p = Programs {
+        scene: api.program(full, [GLSL_HEAD, SCENE_COMMON, NOISE, SCENE_WORLD, SCENE_MODELS, SCENE_GUNS, SCENE_LIGHT, SCENE_MAIN])?,
+        smooth: api.program(full, [GLSL_HEAD, SMOOTH_FS])?,
+        copy: api.program(full, [GLSL_HEAD, COPY_FS])?,
+        bits: api.program([GLSL_HEAD, BITS_VS], [GLSL_HEAD, BITS_FS])?,
+        film: api.program(full, [GLSL_HEAD, FILM_FS])?,
+        text,
+    }
+    let paint = api.program(full, [GLSL_HEAD, NOISE, MATERIAL_FS])?
+    let size: i32 = 1024
+    let mat_a = api.texture_stack(size, 4)
+    let mat_b = api.texture_stack(size, 4)
+    let easel: u32 = 0
+    GlCall.gen(api.objects.gen_frames, 1, mut easel)
+    GlCall.two(api.objects.bind_frame, FRAMEBUFFER, easel)
+    GlCore.viewport(0, 0, size, size)
+    api.use_program(paint)
+    for layer in 0i32..4 {
+        for pass in 0i32..2 {
+            GlCall.attach_layer(api.objects.attach_layer, FRAMEBUFFER, 0x8CE0, if pass == 0 { mat_a } else { mat_b }, 0, layer)
+            api.set1(paint, c"layer", layer.to_f32())
+            api.set1(paint, c"pass", pass.to_f32())
+            full_screen()
+        }
+    }
+    api.make_mips(TEX_ARRAY, mat_a)
+    api.make_mips(TEX_ARRAY, mat_b)
+    v.mat_a = mat_a
+    v.mat_b = mat_b
+    v.resize(w, h, 0.7)
+    v
+}
+
+/// Makes the pictures the scene is drawn into, at `scale` times the size of the window.
+pub fn Gfx.resize(mut v: Gfx, w: i32, h: i32, scale: f32) needs { GlCore, GlCall, std.Unsafe } {
+    for t in [v.now, v.old[0], v.old[1], v.comp] { if t.tex != 0 { GlCore.delete_textures(1, [t.tex]) } }
+    v.w = w
+    v.h = h
+    v.scale = scale
+    let iw = std.num.max(16, (w.to_f32() * scale).to_i32())
+    let ih = std.num.max(16, (h.to_f32() * scale).to_i32())
+    v.now = v.api.target(iw, ih, RGBA32F, false)
+    v.old = [v.api.target(iw, ih, RGBA16F, false), v.api.target(iw, ih, RGBA16F, false)]
+    v.comp = v.api.target(iw, ih, RGBA16F, true)
+    v.fresh = 0
+    v.settled = 0
+}
+
+/// Keeps the game smooth: draws fewer pixels when frames are slow, more when there is time to spare.
+/// Call it with `measured` false before drawing, to follow the window, and true after, to learn the cost.
+pub fn Gfx.balance(mut v: Gfx, ms: f32, w: i32, h: i32, look: Look, measured: bool) needs { GlCore, GlCall, std.Unsafe } {
+    if measured {
+        v.cost += (std.f32.min(ms, 80.0) - v.cost) * 0.06
+        v.settled += 1
+        return
+    }
+    // Sizes follow the number of pixels, so a small window can be drawn in full.
+    let full = std.f32.sqrt(2_073_600.0 / std.f32.max(1.0, w.to_f32() * h.to_f32()))
+    let fixed: f32 = match look.quality { 1 => 0.45, 2 => 0.65, 3 => 0.85, 4 => 1.0, _ => 0.0 }
+    let want = v.scale
+    if fixed > 0.0 {
+        want = std.f32.min(1.0, fixed * full)
+    } else if v.settled > 60 {
+        if v.cost > 15.0 { want = v.scale * std.f32.clamp((11.5 / v.cost).sqrt(), 0.6, 0.95) }
+        if v.cost < 8.0 { want = v.scale * 1.1 }
+        want = std.f32.clamp(want, 0.36, 1.0)
+    }
+    if w != v.w || h != v.h || (want - v.scale).abs() > 0.02 {
+        v.resize(w, h, want)
+        v.cost = 11.5
+    }
+}
+
+fn Gfx.load_font(mut v: Gfx, dc: u64) needs { GlCore, GlCall, Gdi, std.Unsafe } {
+    let mem = Gdi.memory_dc(dc)
+    let map = Gdi.bitmap(dc, ATLAS, ATLAS)
+    let _ = Gdi.select(mem, map)
+    let _ = Gdi.text_color(mem, 0xFFFFFF)
+    let _ = Gdi.back_color(mem, 0)
+    let faces = [c"Bahnschrift", c"Palatino Linotype"]
+    for f in 0u64..2 {
+        let font = Gdi.font(if f == 0 { 116 } else { 124 }, 0, 0, 0, if f == 0 { 500 } else { 700 }, 0, 0, 0, 0, 0, 0, 4, 0, faces[f])
+        let _ = Gdi.select(mem, font)
+        for c in 0u64..96 {
+            let n = f * 96 + c
+            let letter = [(c + 32).to_u8()]
+            let size = Point {}
+            let _ = Gdi.extent(mem, letter, 1, mut size)
+            v.widths.push(size.x.to_f32())
+            let _ = Gdi.text(mem, (n % 16 * 128).to_i32() + 6, (n / 16 * 160).to_i32() + 10, letter, 1)
+        }
+    }
+    let px: Vec<u32> = Vec.filled((ATLAS * ATLAS).to_u64(), 0)
+    let header = BitmapHeader { width: ATLAS, height: -ATLAS }
+    let _ = Gdi.bits(mem, map, 0, ATLAS.to_u32(), mut px, mut header, 0)
+    let data: Vec<f32> = Vec.with_capacity(px.len())
+    for p in px { data.push((p & 255).to_f32() / 255.0) }
+    v.api.upload(mut v.font, ATLAS, ATLAS, 1, data)
+    GlCore.tex_param(TEX_2D, 0x2801, 0x2703)
+    v.api.make_mips(TEX_2D, v.font)
+    let _ = Gdi.delete_dc(mem)
+    let _ = Gdi.delete(map)
+}
+
+/// The brightness of the air at one place, for things the main program does not light.
+fn Gfx.glow_at(v: Gfx, x: f32, y: f32) -> f32 {
+    let per = (LIGHT / N).to_f32()
+    let i = std.num.clamp((x * per).to_i64(), 0, LIGHT - 1)
+    let j = std.num.clamp((y * per).to_i64(), 0, LIGHT - 1)
+    let k = ((j * LIGHT + i) * 2).to_u64()
+    if k + 1 >= v.lamp.len() { return 0.3 }
+    v.lamp[k] * 0.55 + v.lamp[k + 1] * 0.8 + 0.012
+}
+
+struct Near { what: Vec<f32>, dist: i64 }
+
+fn group(a: [f32], b: [f32], c: [f32], d2: f32) -> Near {
+    let what = a.to_vec()
+    for x in b { what.push(x) }
+    for x in c { what.push(x) }
+    Near { what, dist: (d2 * 1000.0).to_i64() }
+}
+
+/// Whether anything at this place could show, cast a shadow into view, or be reflected.
+fn may_show(g: Game, x: f32, y: f32, size: f32) -> bool {
+    let d2 = dist2(x, y, g.x, g.y)
+    if d2 < 4.0 { return true }
+    if (x - g.x) * g.angle.cos() + (y - g.y) * g.angle.sin() < -0.5 { return false }
+    let d = d2.sqrt()
+    let sx = (y - g.y) / d * size
+    let sy = -(x - g.x) / d * size
+    sees(g.level.walls, g.x, g.y, x, y) || sees(g.level.walls, g.x, g.y, x + sx, y + sy) || sees(g.level.walls, g.x, g.y, x - sx, y - sy)
+}
+
+fn flat3(list: Vec<Near>, most: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    let c: Vec<f32> = []
+    for i in 0..std.num.min(most, list.len()) {
+        for k in 0u64..4 {
+            a.push(list[i].what[k])
+            b.push(list[i].what[4 + k])
+            c.push(list[i].what[8 + k])
+        }
+    }
+    (a, b, c)
+}
+
+/// Everything solid or burning near the player: at most 24, closest first.
+fn entities(g: Game, skip_player: bool) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let list: Vec<Near> = []
+    for i in 0..g.foes.len() {
+        let f = g.foes[i]
+        if !may_show(g, f.x, f.y, 0.4) { continue }
+        let d2 = dist2(f.x, f.y, g.x, g.y)
+        let raise: f32 = if f.windup > 0.0 { 1.0 - f.windup / foe_windup(f.kind) } else if f.kind == 0 && f.awake { std.f32.clamp(1.6 - d2.sqrt() * 0.4, 0.0, 0.55) } else { 0.0 }
+        let seed = (i * 37 % 97).to_f32() / 97.0
+        // The dead sort behind the living, so a pile of bodies never hides an attacker.
+        list.push(group([f.x, f.y, 0.0, f.kind.to_f32()], [f.face, f.walk, raise, f.fall], [std.f32.min(1.0, f.flash * 8.0), seed, foe_size(f.kind), 0.0], if f.dead { d2 + 20.0 } else { d2 }))
+    }
+    for i in 0..g.things.len() {
+        let t = g.things[i]
+        if t.kind == GONE || !may_show(g, t.x, t.y, 0.2) { continue }
+        list.push(group([t.x, t.y, 0.0, t.kind.to_f32()], [(t.x * 7.0 + t.y * 3.0), 0.0, 0.0, 0.0], [0.0, 0.3, 1.0, 0.0], dist2(t.x, t.y, g.x, g.y)))
+    }
+    for t in g.level.torches {
+        if !may_show(g, t.x, t.y, 0.3) { continue }
+        list.push(group([t.x, t.y, 0.88, TORCH.to_f32()], [t.face, 0.0, 0.0, 0.0], [0.0, (t.x * 3.7 + t.y).sin() * 0.5 + 0.5, 1.0, 0.0], dist2(t.x, t.y, g.x, g.y) * 0.5))
+    }
+    if g.depth < LAST_LEVEL && may_show(g, g.portal.x, g.portal.y, 0.4) {
+        list.push(group([g.portal.x, g.portal.y, 0.0, PORTAL.to_f32()], [0.3, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], 0.0))
+    }
+    for s in g.shots { list.push(group([s.x, s.y, s.z, FIREBALL.to_f32()], [0.0; 4], [0.0, 0.5, 1.0, 0.0], dist2(s.x, s.y, g.x, g.y) * 0.3)) }
+    for b in g.blasts { list.push(group([b.x, b.y, b.z, BLAST.to_f32()], [0.0, b.age, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], 0.0)) }
+    list.sort_by_key { n => n.dist }
+    flat3(list, 24)
+}
+
+/// Six torches that cast shadows, then up to six moving lights that do not.
+fn lights(g: Game, time: f32, muzzle_at: (f32, f32, f32)) -> (Vec<f32>, Vec<f32>) {
+    let list: Vec<Near> = []
+    for t in g.level.torches {
+        let flick = 0.86 + 0.09 * (time * 11.0 + t.x * 5.0).sin() * (time * 7.3 + t.y).sin() + 0.05 * (time * 23.0 + t.y * 9.0).sin()
+        let x = t.x + t.face.cos() * 0.05
+        let y = t.y + t.face.sin() * 0.05
+        list.push(group([x, y, 1.04, 7.0], [flick, 0.5 * flick, 0.2 * flick, 1.0], [0.0; 4], dist2(t.x, t.y, g.x, g.y)))
+    }
+    list.sort_by_key { n => n.dist }
+    let p: Vec<f32> = []
+    let c: Vec<f32> = []
+    // Torches fade as they leave the list, so no light ever pops.
+    let edge = if list.len() > 6 { (list[6].dist.to_f32() / 1000.0).sqrt() } else { 99.0 }
+    for i in 0u64..6 {
+        if i >= list.len() {
+            for _ in 0..4 {
+                p.push(1.0)
+                c.push(0.0)
+            }
+            continue
+        }
+        let near = (list[i].dist.to_f32() / 1000.0).sqrt()
+        let k = std.f32.clamp((edge - near) / 1.2, 0.0, 1.0) * 5.2
+        for j in 0u64..4 { p.push(list[i].what[j]) }
+        for j in 4u64..7 { c.push(list[i].what[j] * k) }
+        c.push(1.0)
+    }
+    let more: Vec<Near> = []
+    if g.lamp {
+        // Held a little to the right of the eyes and below them.
+        let s = g.angle.sin() * 0.07
+        let c = g.angle.cos() * 0.07
+        more.push(group([g.x - s, g.y + c, g.eye - 0.05, 12.0], [15.0, 13.9, 12.0, 2.0], [], -2.0))
+    }
+    if g.muzzle > 0.0 { more.push(group([muzzle_at.0, muzzle_at.1, muzzle_at.2, 7.0], [5.0 * g.muzzle, 2.9 * g.muzzle, 1.2 * g.muzzle, 0.0], [], 0.0)) }
+    for b in g.blasts {
+        let k = std.f32.max(0.0, 1.0 - b.age * 1.7) * 26.0
+        if k > 0.0 { more.push(group([b.x, b.y, b.z + 0.2, 9.0], [k, k * 0.48, k * 0.15, 1.0], [], 0.0)) }
+    }
+    for s in g.shots { more.push(group([s.x, s.y, s.z, 4.5], [3.0, 1.25, 0.3, 0.0], [], dist2(s.x, s.y, g.x, g.y))) }
+    for t in g.things { if t.kind == RUNE { more.push(group([t.x, t.y, 0.75, 3.5], [1.3, 0.1, 0.06, 0.0], [], dist2(t.x, t.y, g.x, g.y) + 1.0)) } }
+    if g.has_rune && g.depth < LAST_LEVEL { more.push(group([g.portal.x, g.portal.y, 0.6, 5.0], [0.3, 1.1, 2.9, 0.0], [], dist2(g.portal.x, g.portal.y, g.x, g.y))) }
+    more.sort_by_key { n => n.dist }
+    for i in 0..std.num.min(6, more.len()) {
+        for j in 0u64..4 {
+            p.push(more[i].what[j])
+            c.push(more[i].what[j + 4])
+        }
+    }
+    (p, c)
+}
+
+/// How the picture as a whole is treated: hurt, dying, faded, and how long the player has been dead.
+@derive(Copy)
+pub struct Mood { dark: f32 = 0.0, dead: f32 = 0.0, hide_gun: bool = false }
+
+/// Draws the 3D scene. Text added afterwards is put on top by `Gfx.finish`.
+pub fn Gfx.scene(mut v: Gfx, g: Game, look: Look, mood: Mood, time: f32, dt: f32) needs { GlCore, GlCall, std.Unsafe } {
+    let a = v.api
+    v.frame += 1
+    v.fresh += 1
+    if g.level.stamp != v.stamp {
+        v.stamp = g.level.stamp
+        a.upload(mut v.field, FIELD.to_i32(), FIELD.to_i32(), 1, distance_map(g.level.walls))
+        v.lamp = light_map(g.level.walls, g.level.torches)
+        a.upload(mut v.light, LIGHT.to_i32(), LIGHT.to_i32(), 2, v.lamp)
+        v.fade = 1.0
+        v.fresh = 1
+    }
+    v.fade = std.f32.max(0.0, v.fade - dt * 1.3)
+
+    // The head bobs with each step, shakes with blows, and falls to the floor at death.
+    let steady = 1.0 - g.aim * 0.8
+    let drop = std.f32.min(1.0, mood.dead * 1.6)
+    let jolt = g.shake * g.shake * 0.03
+    let yaw = g.angle + (time * 61.0).sin() * jolt
+    let pitch = g.pitch + (time * 73.0).sin() * jolt + drop * 0.25
+    let roll = g.roll + (time * 53.0).sin() * jolt + drop * 1.1 + g.bob.sin() * 0.0035 * steady
+    let bob_z = (g.bob * 2.0).sin() * 0.011 * steady
+    let side = g.bob.sin() * 0.008 * steady
+    let eye = std.f32.lerp(g.eye + bob_z, 0.16, drop * drop)
+    let focal = std.f32.lerp(1.0 / std.f32.tan(look.fov * 0.00872665), if g.weapon == 2 { 2.5 } else { 1.9 }, g.aim * g.aim * (3.0 - 2.0 * g.aim))
+    let cam: [f32; 4] = [g.x - yaw.sin() * side, g.y + yaw.cos() * side, eye, time]
+    let see: [f32; 4] = [yaw, pitch, roll, focal]
+    if v.fresh <= 1 {
+        v.cam_was = cam
+        v.look_was = see
+    }
+
+    // The gun lags a little behind quick turns.
+    let turn = std.f32.clamp(wrap(g.angle - v.angle_was), -0.08, 0.08)
+    let tilt = std.f32.clamp(g.pitch - v.pitch_was, -0.08, 0.08)
+    v.angle_was = g.angle
+    v.pitch_was = g.pitch
+    let ease = std.f32.min(1.0, dt * 11.0)
+    v.sway = Spot { x: v.sway.x + (-turn * 0.5 - v.sway.x) * ease, y: v.sway.y + (-tilt * 0.4 - v.sway.y) * ease }
+    let swing = (g.bash * 3.14159).sin() * 0.09
+    let idle = (time * 1.4).sin() * 0.0009
+    let hold: f32 = 1.0 - g.aim * 0.86
+    let gx = v.sway.x * hold + g.bob.sin() * 0.0045 * hold - swing
+    let gy = v.sway.y * hold - (g.bob * 2.0).sin().abs() * 0.0035 * hold + idle + swing * 0.4
+    let lower: f32 = if mood.hide_gun { 1.0 } else { std.f32.max(drop, g.swap) }
+    let load: f32 = if g.loading > 0.0 { 1.0 - g.loading / gun(g.weapon).load } else { 0.0 }
+
+    let e = entities(g, true)
+    let tip = (g.x + yaw.cos() * 0.45 - yaw.sin() * 0.06, g.y + yaw.sin() * 0.45 + yaw.cos() * 0.06, eye + pitch.sin() * 0.4)
+    let l = lights(g, time, tip)
+    let stains: Vec<Near> = []
+    for m in g.marks {
+        let d2 = dist2(m.x, m.y, g.x, g.y)
+        // Small holes stop mattering sooner than pools of blood.
+        if d2 < (if m.r.abs() < 0.05 { 40.0f32 } else { 160.0 }) { stains.push(group([m.x, m.y, m.z, m.r], [0.0; 4], [0.0; 4], d2)) }
+    }
+    stains.sort_by_key { n => n.dist }
+    let marks = flat3(stains, 32).0
+
+    let s = v.p.scene
+    a.draw_to(v.now)
+    GlCore.disable(0x0BE2)
+    a.use_program(s)
+    a.set4(s, c"cam", cam)
+    a.set4(s, c"look", see)
+    a.set4(s, c"screen", [v.now.w.to_f32(), v.now.h.to_f32(), (v.frame % 1024).to_f32(), 1.0])
+    a.set4(s, c"counts", [(l.0.len() / 4).to_f32(), (e.0.len() / 4).to_f32(), (marks.len() / 4).to_f32(), if g.has_rune { 1.0 } else { 0.0 }])
+    a.set4(s, c"lightP", l.0)
+    a.set4(s, c"lightC", l.1)
+    a.set4(s, c"entA", e.0)
+    a.set4(s, c"entB", e.1)
+    a.set4(s, c"entC", e.2)
+    a.set4(s, c"decals", marks)
+    a.set4(s, c"gunA", [g.weapon.to_f32(), g.kick, load, g.aim])
+    a.set4(s, c"gunB", [gx, gy, if mood.hide_gun { 0.0 } else { g.muzzle }, lower])
+    a.set_texture(s, c"fieldTex", 1, TEX_2D, v.field)
+    a.set_texture(s, c"lightTex", 2, TEX_2D, v.light)
+    a.set_texture(s, c"matA", 3, TEX_ARRAY, v.mat_a)
+    a.set_texture(s, c"matB", 4, TEX_ARRAY, v.mat_b)
+    full_screen()
+
+    let into = v.old[v.frame % 2]
+    let from = v.old[(v.frame + 1) % 2]
+    let m = v.p.smooth
+    a.draw_to(into)
+    a.use_program(m)
+    a.set_texture(m, c"now", 1, TEX_2D, v.now.tex)
+    a.set_texture(m, c"before", 2, TEX_2D, from.tex)
+    a.set4(m, c"cam", cam)
+    a.set4(m, c"look", see)
+    a.set4(m, c"camOld", v.cam_was)
+    a.set4(m, c"lookOld", v.look_was)
+    a.set4(m, c"screen", [v.now.w.to_f32(), v.now.h.to_f32(), v.fresh.to_f32(), 0.0])
+    full_screen()
+    v.cam_was = cam
+    v.look_was = see
+
+    a.draw_to(v.comp)
+    a.use_program(v.p.copy)
+    a.set_texture(v.p.copy, c"scene", 1, TEX_2D, into.tex)
+    full_screen()
+    v.particles(g, cam, see)
+    a.make_mips(TEX_2D, v.comp.tex)
+}
+
+/// Sparks, dust, smoke and drops of blood, as small soft squares facing the camera.
+fn Gfx.particles(mut v: Gfx, g: Game, cam: [f32; 4], see: [f32; 4]) needs { GlCore, GlCall, std.Unsafe } {
+    let cy = see[0].cos()
+    let sy = see[0].sin()
+    let cp = see[1].cos()
+    let sp = see[1].sin()
+    let cr = see[2].cos()
+    let sr = see[2].sin()
+    let wide = v.w.to_f32() / v.h.to_f32()
+    let out: Vec<f32> = []
+    for b in g.bits {
+        let x = b.x - cam[0]
+        let y = b.y - cam[1]
+        let z = b.z - cam[2]
+        let depth = x * cy * cp + y * sy * cp + z * sp
+        if depth < 0.12 || depth > 14.0 { continue }
+        let px = -x * sy + y * cy
+        let py = -x * cy * sp - y * sy * sp + z * cp
+        let k = see[3] / depth
+        let sx = (cr * px + sr * py) * k / wide
+        let ty = (-sr * px + cr * py) * k
+        let r = std.f32.min(0.6, b.size * k)
+        if sx.abs() > 1.0 + r || ty.abs() > 1.0 + r { continue }
+        let age = b.life / b.whole
+        let l = v.glow_at(b.x, b.y)
+        let tint: [f32; 4] = match b.matter {
+            .Gore => [0.10 * l, 0.004 * l, 0.003 * l, 0.95 * std.f32.min(1.0, age * 3.0)],
+            .Spark => [7.0 * age, 3.0 * age * age, 0.7 * age * age, 1.0],
+            .Dust => [0.20 * l, 0.15 * l, 0.105 * l, 0.42 * age],
+            .Smoke => [0.07 * l, 0.052 * l, 0.04 * l, 0.5 * std.f32.min(1.0, age * 1.4)],
+        }
+        for corner in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            out.push(sx + corner.0 * r / wide)
+            out.push(ty + corner.1 * r)
+            out.push(depth)
+            out.push(1.0)
+            for t in tint { out.push(t) }
+        }
+    }
+    let p = v.p.bits
+    GlCore.enable(0x0BE2)
+    GlCore.blend(0x0302, 0x0303)
+    v.api.use_program(p)
+    v.api.set_texture(p, c"scene", 1, TEX_2D, v.now.tex)
+    v.api.draw_mesh(v.mesh, out)
+    GlCore.disable(0x0BE2)
+}
+
+/// Gives the scene its film look and draws the waiting text over it, into `out` or the window.
+pub fn Gfx.finish(mut v: Gfx, g: Game, look: Look, mood: Mood, time: f32, out: Target) needs { GlCore, GlCall, std.Unsafe } {
+    let a = v.api
+    let f = v.p.film
+    a.draw_to(out)
+    a.use_program(f)
+    a.set_texture(f, c"scene", 1, TEX_2D, v.comp.tex)
+    a.set4(f, c"screen", [v.w.to_f32(), v.h.to_f32(), std.f32.rem_euclid(time, 100.0), 0.0])
+    let weak: f32 = if g.status == .Playing { std.f32.clamp((35.0 - g.hp) / 35.0, 0.0, 1.0) } else { 0.0 }
+    a.set4(f, c"mood", [g.hurt, weak, std.f32.clamp(std.f32.max(v.fade, mood.dark), 0.0, 1.0), look.bright])
+    a.set4(f, c"lens", [g.aim, std.f32.min(1.0, mood.dead * 0.6), 0.0, 0.0])
+    full_screen()
+    v.flush_text()
+}
+
+/// Draws the waiting text and shapes into the current target.
+fn Gfx.flush_text(mut v: Gfx) needs { GlCore, GlCall, std.Unsafe } {
+    GlCore.enable(0x0BE2)
+    GlCore.blend(0x0302, 0x0303)
+    v.api.use_program(v.p.text)
+    v.api.set_texture(v.p.text, c"font", 1, TEX_2D, v.font)
+    v.api.draw_mesh(v.mesh, v.ink)
+    GlCore.disable(0x0BE2)
+    v.ink = []
+}
+
+/// The width of the screen when its height is counted as 1080.
+pub fn Gfx.wide(v: Gfx) -> f32 { 1080.0 * v.w.to_f32() / v.h.to_f32() }
+
+fn Gfx.quad(mut v: Gfx, x: f32, y: f32, w: f32, h: f32, u: [f32; 4], color: u32, alpha: f32) {
+    let wide = v.wide()
+    let r = (color >> 16 & 255).to_f32() / 255.0
+    let g = (color >> 8 & 255).to_f32() / 255.0
+    let b = (color & 255).to_f32() / 255.0
+    for c in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        for n in [(x + w * c.0) / wide, (y + h * c.1) / 1080.0, std.f32.lerp(u[0], u[2], c.0), std.f32.lerp(u[1], u[3], c.1), r, g, b, alpha] { v.ink.push(n) }
+    }
+}
+
+pub fn Gfx.box(mut v: Gfx, x: f32, y: f32, w: f32, h: f32, color: u32, alpha: f32) { v.quad(x, y, w, h, [-1.0; 4], color, alpha) }
+
+pub fn Gfx.text_width(v: Gfx, font: u64, size: f32, s: str) -> f32 {
+    let sum: f32 = 0.0
+    for c in std.bytes.of_str(s) { if c >= 32 && c < 128 { sum += v.widths[font * 96 + c.to_u64() - 32] } }
+    sum * size / 116.0
+}
+
+/// Writes with the middle of the line at `x` when `align` is 0.5, its start at 0 and its end at 1.
+pub fn Gfx.text(mut v: Gfx, font: u64, align: f32, x: f32, y: f32, size: f32, s: str, color: u32, alpha: f32) {
+    let k = size / 116.0
+    for pass in 0u64..2 {
+        // A soft dark copy underneath keeps letters readable over bright stone.
+        let off: f32 = if pass == 0 { std.f32.max(1.5, size * 0.045) } else { 0.0 }
+        let at = x - v.text_width(font, size, s) * align + off
+        for c in std.bytes.of_str(s) {
+            if c < 32 || c > 127 { continue }
+            let n = font * 96 + c.to_u64() - 32
+            let u = (n % 16 * 128).to_f32() + 2.0
+            let t = (n / 16 * 160).to_f32()
+            let w = std.f32.min(124.0, v.widths[n] + 8.0)
+            let a = ATLAS.to_f32()
+            v.quad(at - 4.0 * k, y + off - 10.0 * k, w * k, 140.0 * k, [u / a, t / a, (u + w) / a, (t + 140.0) / a], if pass == 0 { 0 } else { color }, if pass == 0 { alpha * 0.6 } else { alpha })
+            at += v.widths[n] * k
+        }
+    }
+}
